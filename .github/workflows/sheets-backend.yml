@@ -1,9 +1,9 @@
 name: Check and deploy Sheets backend
 on:
   push:
-    paths: ['backend/cloudflare/**', '.github/workflows/sheets-backend.yml']
+    paths: ['backend/cloudflare/**', 'gas/**', 'scripts/gas-sources.mjs', '.github/workflows/sheets-backend.yml']
   pull_request:
-    paths: ['backend/cloudflare/**', '.github/workflows/sheets-backend.yml']
+    paths: ['backend/cloudflare/**', 'gas/**', 'scripts/gas-sources.mjs', '.github/workflows/sheets-backend.yml']
   workflow_dispatch:
     inputs:
       deploy:

@@ -4,10 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "build:business": "node build-business.mjs",
+    "test": "node build-business.mjs --check && node --test test/*.test.mjs",
     "dev": "wrangler dev --local",
     "check": "wrangler deploy --dry-run --outdir .build",
     "deploy": "wrangler deploy"
   },
-  "devDependencies": {"wrangler": "^4.0.0"}
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
 }

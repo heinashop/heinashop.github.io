@@ -106,11 +106,12 @@ VITE_API_URL=https://heina-sheets-api.<帳號子網域>.workers.dev/api
 
 ## 程式位置
 
-- `src/business.mjs`：由目前候選版本移植的獨立業務邏輯，涵蓋登入、團務、日記帳、付款、預購、記帳及商城。
+- `src/business.mjs`：由 `gas/*.gs` 產生的業務邏輯（登入、團務、日記帳、付款、預購、記帳、商城）。不要直接改這個檔案。
 - `src/sheets-model.mjs`：在請求中執行的表格模型與變更批次。
 - `src/google-sheets.mjs`：服務帳號 OAuth 與 Sheets API。
 - `src/worker.mjs`：HTTP、來源限制、限流、Durable Object 排隊及寫入核對。
 - `source-manifest.json`：移植時的來源雜湊；不含私人資料。
-- `import-business.mjs`：一次性移植工具；已有獨立模組時會拒絕覆寫。後續維護直接修改 `business.mjs`，不依賴 `.gs` 檔或 Apps Script。
+- `build-business.mjs`：從 `gas/*.gs` 重新產生 `business.mjs`。商業邏輯只改 `gas/*.gs`，改完執行 `npm run build:business`；`npm test` 會先檢查兩邊一致，不一致就失敗。Apps Script 與 Cloudflare 因此永遠是同一套規則。
+- `test/groups.test.mjs`：團務讀寫的回歸測試（團不會消失、不會被舊資料蓋回去、刪團要明確指定）。
 
 官方參考：[Cloudflare Workers](https://developers.cloudflare.com/workers/)、[Durable Objects](https://developers.cloudflare.com/durable-objects/)、[Google Sheets batchUpdate](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/batchUpdate)、[服務帳號授權](https://developers.google.com/identity/protocols/oauth2/service-account)。
