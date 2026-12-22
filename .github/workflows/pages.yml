@@ -34,6 +34,9 @@ jobs:
       - name: Route check
         run: node scripts/verify-app-routes.mjs
 
+      - name: Group data safety tests
+        run: npm run test:data
+
       - name: Build
         run: npm run build
         env:

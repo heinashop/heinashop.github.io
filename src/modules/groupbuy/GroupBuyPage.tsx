@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useApi } from '../../context/useApi'
+import { saveGroupChange, savePortalConfig } from '../../sync/groupWrites'
 import type {
   BankJournalRow,
   GroupBuyGroup,
   GroupBuyOrder,
-  GroupBuySavePayload,
   PortalConfig,
 } from '../../api/types'
 import { agentLog } from '../../debug/agentLog'
@@ -48,7 +48,7 @@ export function GroupBuyPage() {
   const [loading, setLoading] = useState(true)
   const [appMode, setAppMode] = useState<'gateway' | 'admin'>('gateway')
   const [groups, setGroups] = useState<GroupBuyGroup[]>([])
-  const [bankJournal, setBankJournal] = useState<BankJournalRow[]>([])
+  const [, setBankJournal] = useState<BankJournalRow[]>([])
   const [exchangeRate, setExchangeRate] = useState(0.22)
   const [portalConfig, setPortalConfig] = useState<PortalConfig>({
     title: '訂單自助查詢',
@@ -103,6 +103,9 @@ export function GroupBuyPage() {
   const [editingAmounts, setEditingAmounts] = useState<Record<string, number | string>>({})
   const [payConfirmNote, setPayConfirmNote] = useState('')
 
+  /** 開啟當時每一團的內容，用來分辨哪些團是在這一頁改過的。 */
+  const loadedRef = useRef(new Map<string, string>())
+
   const load = useCallback(async () => {
     setLoading(true)
     try {
@@ -121,6 +124,7 @@ export function GroupBuyPage() {
         exchangeRate: number
         portalConfig: PortalConfig
       }>({ module: 'groupbuy', action: 'getAppData' })
+      loadedRef.current = new Map((data.groups || []).map((g) => [g.id, JSON.stringify(g)]))
       if (!data.groups?.length) setGroups([demoGroup()])
       else setGroups(data.groups)
       setBankJournal(data.bankJournal || [])
@@ -145,14 +149,18 @@ export function GroupBuyPage() {
   const uploadToCloud = async () => {
     setStatusMsg('同步中…')
     try {
-      const realGroups = groups.filter((g) => g.id !== 'demo-123')
-      const payload: GroupBuySavePayload = {
-        groups: realGroups,
-        bankJournal,
-        exchangeRate,
-        portalConfig,
-      }
-      await api.call({ module: 'groupbuy', action: 'saveAppData', payload })
+      // 這一頁的清單是開啟當時讀的。只把在這一頁改過或新增的團寫回去，其他團不動、也不刪。
+      const mine = new Map(
+        groups
+          .filter((g) => g.id !== 'demo-123' && loadedRef.current.get(g.id) !== JSON.stringify(g))
+          .map((g) => [g.id, g]),
+      )
+      await saveGroupChange(api, (current) => {
+        const known = new Set(current.map((g) => g.id))
+        return [...current.map((g) => mine.get(g.id) || g), ...[...mine.values()].filter((g) => !known.has(g.id))]
+      })
+      await savePortalConfig(api, (current) => ({ ...current, ...portalConfig }), exchangeRate)
+      loadedRef.current = new Map(groups.map((g) => [g.id, JSON.stringify(g)]))
       setStatusMsg('已同步')
     } catch (e) {
       console.error(e)

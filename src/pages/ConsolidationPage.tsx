@@ -5,7 +5,7 @@ import { Btn, Empty, PageHeader } from '../components/ui'
 import { PageLayout } from '../components/app/PageLayout'
 import { useApi } from '../context/useApi'
 import { useDaigouStore } from '../daigou/store'
-import { isSheetEditing, mergeGroupList } from '../sync/sheetSync'
+import { isSheetEditing, mergeSliceGroups } from '../sync/sheetSync'
 import { useRemoteSlice } from '../sync/SheetSyncBridge'
 import { applySavedRevisions, buildGroupSavePayload, type SaveResult } from '../sync/groupSave'
 import type {
@@ -53,11 +53,9 @@ export function ConsolidationPage() {
 
   useRemoteSlice((slice) => {
     if (isSheetEditing() || busy || draft.billedWeightKg || draft.intlFeeTwd || draft.intlTrackingNo || draft.carrier || draft.note) return
-    if (slice.groups) {
-      const incoming = slice.groups as GroupBuyGroup[]
-      setGroups((prev) => mergeGroupList(prev, incoming))
-      baseGroupsRef.current = mergeGroupList(baseGroupsRef.current, incoming)
-    }
+    setGroups((prev) => mergeSliceGroups(prev, slice))
+    baseGroupsRef.current = mergeSliceGroups(baseGroupsRef.current, slice)
+    if (slice.consolidationShipments) setShipments(slice.consolidationShipments as ConsolidationShipment[])
     if (slice.paymentReports) setAppRest((prev) => (prev ? { ...prev, paymentReports: slice.paymentReports as GroupBuyAppData['paymentReports'] } : prev))
     if (slice.bankJournal) setAppRest((prev) => (prev ? { ...prev, bankJournal: slice.bankJournal as GroupBuyAppData['bankJournal'] } : prev))
   })
@@ -97,19 +95,24 @@ export function ConsolidationPage() {
       setAppRest(rest)
       if (nextShips !== rawShips) {
         const syncedGroups = syncGroupStatusesFromShipments(rawGroups, nextShips)
-        const { payload, mutationMode } = buildGroupSavePayload(rawGroups, syncedGroups, {
-          bankJournal: rest.bankJournal,
-          exchangeRate: rest.exchangeRate,
-          portalConfig: rest.portalConfig || {
-            title: '訂單自助查詢',
-            intro: '',
-            websiteUrl: '',
-            groupUrl: '',
-            extraNote: '',
+        const { payload, mutationMode } = buildGroupSavePayload(
+          rawGroups,
+          syncedGroups,
+          {
+            bankJournal: rest.bankJournal,
+            exchangeRate: rest.exchangeRate,
+            portalConfig: rest.portalConfig || {
+              title: '訂單自助查詢',
+              intro: '',
+              websiteUrl: '',
+              groupUrl: '',
+              extraNote: '',
+            },
+            paymentReports: rest.paymentReports,
+            consolidationShipments: nextShips,
           },
-          paymentReports: rest.paymentReports,
-          consolidationShipments: nextShips,
-        })
+          { consolidationShipments: rawShips },
+        )
         const saved = await api.call<SaveResult>({ module: 'groupbuy', action: 'saveAppData', payload })
         const committed = mutationMode ? applySavedRevisions(syncedGroups, saved) : syncedGroups
         baseGroupsRef.current = committed
@@ -143,19 +146,24 @@ export function ConsolidationPage() {
     if (!appRest) return
     const shipsSynced = syncShipmentsFromGroupStatuses(nextGroups, nextShips)
     const synced = syncGroupStatusesFromShipments(nextGroups, shipsSynced)
-    const { payload, mutationMode } = buildGroupSavePayload(baseGroupsRef.current, synced, {
-      bankJournal: appRest.bankJournal,
-      exchangeRate: appRest.exchangeRate,
-      portalConfig: appRest.portalConfig || {
-        title: '訂單自助查詢',
-        intro: '',
-        websiteUrl: '',
-        groupUrl: '',
-        extraNote: '',
+    const { payload, mutationMode } = buildGroupSavePayload(
+      baseGroupsRef.current,
+      synced,
+      {
+        bankJournal: appRest.bankJournal,
+        exchangeRate: appRest.exchangeRate,
+        portalConfig: appRest.portalConfig || {
+          title: '訂單自助查詢',
+          intro: '',
+          websiteUrl: '',
+          groupUrl: '',
+          extraNote: '',
+        },
+        paymentReports: appRest.paymentReports,
+        consolidationShipments: shipsSynced,
       },
-      paymentReports: appRest.paymentReports,
-      consolidationShipments: shipsSynced,
-    })
+      { consolidationShipments: shipments },
+    )
     const saved = await api.call<SaveResult>({ module: 'groupbuy', action: 'saveAppData', payload })
     const committed = mutationMode ? applySavedRevisions(synced, saved) : synced
     baseGroupsRef.current = committed

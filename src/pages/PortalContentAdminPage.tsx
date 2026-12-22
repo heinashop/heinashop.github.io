@@ -12,9 +12,9 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useApi } from '../context/useApi'
+import { savePortalConfig } from '../sync/groupWrites'
 import type {
   GroupBuyAppData,
-  GroupBuySavePayload,
   PortalAnnouncement,
   PortalConfig,
   PortalFaqItem,
@@ -75,20 +75,12 @@ export function PortalContentAdminPage() {
   const [saving, setSaving] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
   const [activeTab, setActiveTab] = useState<AdminTab>('basic')
-  const [groups, setGroups] = useState<GroupBuyAppData['groups']>([])
-  const [bankJournal, setBankJournal] = useState<GroupBuyAppData['bankJournal']>([])
-  const [exchangeRate, setExchangeRate] = useState(0.22)
-  const [paymentReports, setPaymentReports] = useState<GroupBuyAppData['paymentReports']>([])
   const [portal, setPortal] = useState<PortalConfig>(() => normalizePortal({}))
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData' })
-      setGroups(data.groups || [])
-      setBankJournal(data.bankJournal || [])
-      setExchangeRate(data.exchangeRate ?? 0.22)
-      setPaymentReports(data.paymentReports || [])
       const merged = normalizePortal(data.portalConfig || {})
       setPortal({
         ...merged,
@@ -139,14 +131,8 @@ export function PortalContentAdminPage() {
         threadsUrl: th?.url || portal.threadsUrl,
         groupUrl: lineSlot?.url || portal.groupUrl,
       }
-      const payload: GroupBuySavePayload = {
-        groups,
-        bankJournal,
-        exchangeRate,
-        paymentReports,
-        portalConfig: portalToSave,
-      }
-      await api.call({ module: 'groupbuy', action: 'saveAppData', payload })
+      // 只存顧客頁設定。不把這一頁開啟時讀到的團務與付款回報送回去。
+      await savePortalConfig(api, () => portalToSave)
       setPortal({
         ...portalToSave,
         guideInfographics: editableGuideInfographics(portalToSave),
@@ -162,7 +148,7 @@ export function PortalContentAdminPage() {
     } finally {
       setSaving(false)
     }
-  }, [api, bankJournal, exchangeRate, groups, paymentReports, portal])
+  }, [api, portal])
 
   const announcements = Array.isArray(portal.announcements) ? portal.announcements : []
   const faqItems = Array.isArray(portal.faqItems) ? portal.faqItems : []

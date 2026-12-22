@@ -5,7 +5,8 @@ import { Btn, PageHeader } from '../../components/ui'
 import { useDaigouStore } from '../../daigou/store'
 import { GroupSetupModal, type GroupSetupFormValues } from '../../components/groups/GroupSetupModal'
 import { useApi } from '../../context/useApi'
-import { isSheetEditing, mergeGroupList, setSheetEditing } from '../../sync/sheetSync'
+import { isSheetEditing, mergeSliceGroups, setSheetEditing, type SheetSlice } from '../../sync/sheetSync'
+import { fetchEndedGroups, fetchFullGroups, hasGroupHeaders } from '../../sync/groupHydration'
 import { useRemoteSlice } from '../../sync/SheetSyncBridge'
 import { applySavedRevisions, buildGroupSavePayload, type SaveResult } from '../../sync/groupSave'
 import type {
@@ -169,10 +170,6 @@ export function V50GroupOpsPage() {
   const [statusMsg, setStatusMsg] = useState('')
   const [search, setSearch] = useState('')
   const searchInputRef = useRef<HTMLInputElement>(null)
-  const [endedGroupCount, setEndedGroupCount] = useState(0)
-  const [endedGroups, setEndedGroups] = useState<GroupBuyGroup[] | null>(null)
-  const endedGroupsRef = useRef<GroupBuyGroup[] | null>(null)
-  endedGroupsRef.current = endedGroups
   const [groupStatusTab, setGroupStatusTab] = useState<V50GroupStatus>('已登記')
   const [groupSort, setGroupSort] = useState<GroupSortKey>('newest')
   const [viewGroupId, setViewGroupIdState] = useState<string | null>(null)
@@ -203,15 +200,17 @@ export function V50GroupOpsPage() {
     setSheetEditing(orderOpen || setupOpen || Boolean(editingGroup))
     return () => setSheetEditing(false)
   }, [editingGroup, orderOpen, setupOpen])
+  /** 把後端回來的團併進畫面與「上次儲存時的樣子」，兩邊要一起更新，之後比對差異才會對。 */
+  const applySlice = useCallback((slice: SheetSlice) => {
+    setGroups((prev) => mergeSliceGroups(prev, slice))
+    baseGroupsRef.current = mergeSliceGroups(baseGroupsRef.current, slice)
+  }, [])
   useRemoteSlice((slice) => {
     if (isSheetEditing()) return
-    if (slice.groups) {
-      const incoming = slice.groups as GroupBuyGroup[]
-      setGroups((prev) => mergeGroupList(prev, incoming))
-      baseGroupsRef.current = mergeGroupList(baseGroupsRef.current, incoming)
-    }
+    applySlice(slice)
     if (slice.bankJournal) setBankJournal(slice.bankJournal as BankJournalRow[])
     if (slice.paymentReports) setPaymentReports(slice.paymentReports as GroupBuyAppData['paymentReports'])
+    if (slice.consolidationShipments) setConsolidationShipments(slice.consolidationShipments as ConsolidationShipment[])
   })
   const [orderForm, setOrderForm] = useState<GroupBuyOrder | null>(null)
   const [tempItem, setTempItem] = useState({ name: '', qty: 1, jpy: '', twd: '' })
@@ -231,43 +230,42 @@ export function V50GroupOpsPage() {
       const nextShips = syncShipmentsFromGroupStatuses(rawGroups, ships)
       const synced = groupStatusesNeedSync(rawGroups, nextShips)
       const nextGroups = synced ?? rawGroups
-      const keepEnded = (list: GroupBuyGroup[]) => {
-        const ended = endedGroupsRef.current || []
-        if (!ended.length) return list
-        const ids = new Set(list.map((g) => g.id))
-        return [...list, ...ended.filter((g) => !ids.has(g.id))]
-      }
-      const shown = keepEnded(nextGroups)
-      setGroups(shown)
+      setGroups(nextGroups)
       setConsolidationShipments(nextShips)
       setBankJournal(data.bankJournal || [])
       setPaymentReports(data.paymentReports || [])
       setExchangeRate(data.exchangeRate ?? 0.22)
       setPortalConfig(data.portalConfig)
-      setEndedGroupCount(Number(data.endedGroupCount) || 0)
       setStatusMsg('')
-      if (!(synced || nextShips !== ships)) {
-        baseGroupsRef.current = keepEnded(rawGroups)
-      }
+      baseGroupsRef.current = rawGroups
       try {
-        for (const g of shown) syncV50GroupOrdersToDaigou(g)
+        for (const g of nextGroups) if (!g.ordersOmitted) syncV50GroupOrdersToDaigou(g)
       } catch (syncError) {
         console.error(syncError)
       }
       if (synced || nextShips !== ships) {
         try {
-          const { payload, mutationMode } = buildGroupSavePayload(rawGroups, nextGroups, {
-            bankJournal: data.bankJournal || [],
-            exchangeRate: data.exchangeRate ?? 0.22,
-            portalConfig: data.portalConfig,
-            paymentReports: data.paymentReports || [],
-            consolidationShipments: nextShips,
-          })
+          const { payload, mutationMode } = buildGroupSavePayload(
+            rawGroups,
+            nextGroups,
+            {
+              bankJournal: data.bankJournal || [],
+              exchangeRate: data.exchangeRate ?? 0.22,
+              portalConfig: data.portalConfig,
+              paymentReports: data.paymentReports || [],
+              consolidationShipments: nextShips,
+            },
+            { paymentReports: data.paymentReports || [], consolidationShipments: ships },
+          )
           const saved = await api.call<SaveResult>({ module: 'groupbuy', action: 'saveAppData', payload })
-          baseGroupsRef.current = keepEnded(mutationMode ? applySavedRevisions(nextGroups, saved) : nextGroups)
+          const committed = mutationMode ? applySavedRevisions(nextGroups, saved) : nextGroups
+          baseGroupsRef.current = committed
+          setGroups(committed)
         } catch (saveError) {
+          // 自動同步狀態沒存成功：畫面退回後端目前的樣子，下次載入再試。
           console.error(saveError)
-          baseGroupsRef.current = keepEnded(rawGroups)
+          setGroups(rawGroups)
+          setConsolidationShipments(ships)
         }
       }
     } catch (e) {
@@ -282,35 +280,38 @@ export function V50GroupOpsPage() {
     void load()
   }, [load])
 
-  useEffect(() => {
-    if (groupStatusTab !== '已結束' || endedGroups) return
-    let cancel = false
-    void (async () => {
+  /** 已結束的團平常只有標頭。打開、編輯之前把整團讀回來。 */
+  const loadFullGroup = useCallback(
+    async (groupId: string) => {
       try {
-        const data = await api.call<GroupBuyAppData>({
-          module: 'groupbuy',
-          action: 'getAppData',
-          payload: { groupScope: 'ended', fresh: true },
-        })
-        if (cancel) return
-        const incoming = data.groups || []
-        setEndedGroups(incoming)
-        setEndedGroupCount(incoming.length)
-        setGroups((prev) => {
-          const ids = new Set(prev.map((g) => g.id))
-          return [...prev, ...incoming.filter((g) => !ids.has(g.id))]
-        })
-        const ids = new Set(baseGroupsRef.current.map((g) => g.id))
-        baseGroupsRef.current = [...baseGroupsRef.current, ...incoming.filter((g) => !ids.has(g.id))]
+        applySlice(await fetchFullGroups(api, [groupId]))
+        return true
       } catch (e) {
         console.error(e)
-        if (!cancel) setStatusMsg('讀取已結束團務失敗')
+        setStatusMsg('讀取這個團的客訂失敗，請再試一次')
+        return false
       }
-    })()
-    return () => {
-      cancel = true
+    },
+    [api, applySlice],
+  )
+
+  /** 匯出、匯入要用到每一團的客訂，先把已結束的團都讀回來。 */
+  const loadAllEndedGroups = useCallback(async () => {
+    if (!hasGroupHeaders(baseGroupsRef.current)) return true
+    try {
+      applySlice(await fetchEndedGroups(api))
+      return true
+    } catch (e) {
+      console.error(e)
+      setStatusMsg('讀取已結束團務失敗')
+      return false
     }
-  }, [api, endedGroups, groupStatusTab])
+  }, [api, applySlice])
+
+  const viewGroupNeedsOrders = Boolean(viewGroupId && groups.find((g) => g.id === viewGroupId)?.ordersOmitted)
+  useEffect(() => {
+    if (viewGroupId && viewGroupNeedsOrders) void loadFullGroup(viewGroupId)
+  }, [loadFullGroup, viewGroupId, viewGroupNeedsOrders])
 
   useEffect(() => {
     const fromUrl = searchParams.get('group')
@@ -333,24 +334,34 @@ export function V50GroupOpsPage() {
         setStatusMsg('上一筆儲存還在進行中，請稍候再按')
         return false
       }
+      if (nextGroups.some((g) => g.ordersOmitted && (g.orders || []).length > 0)) {
+        // 這個團的客訂還沒讀回來就被改了；存下去會漏掉這次的修改。
+        setStatusMsg('這個團的客訂還在讀取，請稍候再存一次')
+        return false
+      }
       savingRef.current = true
       setStatusMsg('儲存中…')
       let ok = false
       try {
         const nextShips = syncShipmentsFromGroupStatuses(nextGroups, consolidationShipments)
-        const { payload, mutationMode } = buildGroupSavePayload(baseGroupsRef.current, nextGroups, {
-          bankJournal: nextJournal,
-          exchangeRate,
-          portalConfig: portalConfig || {
-            title: '訂單自助查詢',
-            intro: '',
-            websiteUrl: '',
-            groupUrl: '',
-            extraNote: '',
+        const { payload, mutationMode } = buildGroupSavePayload(
+          baseGroupsRef.current,
+          nextGroups,
+          {
+            bankJournal: nextJournal,
+            exchangeRate,
+            portalConfig: portalConfig || {
+              title: '訂單自助查詢',
+              intro: '',
+              websiteUrl: '',
+              groupUrl: '',
+              extraNote: '',
+            },
+            paymentReports: nextPaymentReports,
+            consolidationShipments: nextShips,
           },
-          paymentReports: nextPaymentReports,
-          consolidationShipments: nextShips,
-        })
+          { paymentReports: paymentReports || [], consolidationShipments },
+        )
         const saved = await api.call<SaveResult>({ module: 'groupbuy', action: 'saveAppData', payload })
         const committed = mutationMode ? applySavedRevisions(nextGroups, saved) : nextGroups
         baseGroupsRef.current = committed
@@ -383,9 +394,8 @@ export function V50GroupOpsPage() {
     for (const g of opsGroups) {
       counts[normalizeGroupStatus(g.status)] += 1
     }
-    counts.已結束 = endedGroups ? endedGroups.filter(isInGroupOps).length : endedGroupCount
     return counts
-  }, [endedGroupCount, endedGroups, opsGroups])
+  }, [opsGroups])
 
   const filteredGroups = useMemo(() => {
     const list = opsGroups.filter((g) => {
@@ -458,15 +468,28 @@ export function V50GroupOpsPage() {
     setSetupOpen(true)
   }
 
-  function openEditGroup(g: GroupBuyGroup) {
-    setEditingGroup(g)
+  async function openEditGroup(g: GroupBuyGroup) {
+    let target = g
+    if (g.ordersOmitted) {
+      if (!(await loadFullGroup(g.id))) return
+      target = baseGroupsRef.current.find((x) => x.id === g.id) || g
+    }
+    setEditingGroup(target)
     setSetupOpen(true)
+  }
+
+  async function openExcel(mode: 'export' | 'import') {
+    if (!(await loadAllEndedGroups())) return
+    setExcelModal(mode)
   }
 
   async function submitGroupForm(values: GroupSetupFormValues) {
     const ng = formToGroup(values, editingGroup || undefined)
     const next = editingGroup
-      ? groups.map((g) => (g.id === editingGroup.id ? { ...ng, orders: g.orders } : g))
+      ? groups.map((g) =>
+          // 表單只管團的欄位；客訂與版本沿用畫面上現有的。
+          g.id === editingGroup.id ? { ...ng, orders: g.orders, groupRevision: g.groupRevision } : g,
+        )
       : [ng, ...groups]
     const ok = await persist(next)
     if (!ok) return
@@ -729,11 +752,11 @@ export function V50GroupOpsPage() {
         action={
           <>
             <div className="v50-ops-tools">
-              <Btn variant="secondary" onClick={() => setExcelModal('export')}>
+              <Btn variant="secondary" onClick={() => void openExcel('export')}>
                 <FileDown className="h-4 w-4" />
                 匯出 Excel
               </Btn>
-              <Btn variant="secondary" onClick={() => setExcelModal('import')}>
+              <Btn variant="secondary" onClick={() => void openExcel('import')}>
                 <FileUp className="h-4 w-4" />
                 匯入 Excel
               </Btn>

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { RefreshCw } from 'lucide-react'
 import { Btn, PageHeader } from '../components/ui'
 import { useApi } from '../context/useApi'
-import { isSheetEditing, mergeGroupList } from '../sync/sheetSync'
+import { isSheetEditing, mergeSliceGroups } from '../sync/sheetSync'
 import { useRemoteSlice } from '../sync/SheetSyncBridge'
 import { applySavedRevisions, buildGroupSavePayload, type SaveResult } from '../sync/groupSave'
 import type { GroupBuyAppData } from '../api/types'
@@ -19,11 +19,8 @@ export function PaymentReviewPage() {
   const baseGroupsRef = useRef<GroupBuyAppData['groups']>([])
   useRemoteSlice((slice) => {
     if (isSheetEditing()) return
-    if (slice.groups) {
-      const incoming = slice.groups as GroupBuyAppData['groups']
-      setGroups((prev) => mergeGroupList(prev, incoming))
-      baseGroupsRef.current = mergeGroupList(baseGroupsRef.current, incoming)
-    }
+    setGroups((prev) => mergeSliceGroups(prev, slice))
+    baseGroupsRef.current = mergeSliceGroups(baseGroupsRef.current, slice)
     if (slice.paymentReports) setPaymentReports(slice.paymentReports as GroupBuyAppData['paymentReports'])
   })
   const [bankJournal, setBankJournal] = useState<GroupBuyAppData['bankJournal']>([])
@@ -62,18 +59,23 @@ export function PaymentReviewPage() {
     ) => {
       setStatusMsg('儲存中…')
       try {
-        const { payload, mutationMode } = buildGroupSavePayload(baseGroupsRef.current, nextGroups, {
-          bankJournal: nextJournal,
-          exchangeRate,
-          portalConfig: portalConfig || {
-            title: '訂單自助查詢',
-            intro: '',
-            websiteUrl: '',
-            groupUrl: '',
-            extraNote: '',
+        const { payload, mutationMode } = buildGroupSavePayload(
+          baseGroupsRef.current,
+          nextGroups,
+          {
+            bankJournal: nextJournal,
+            exchangeRate,
+            portalConfig: portalConfig || {
+              title: '訂單自助查詢',
+              intro: '',
+              websiteUrl: '',
+              groupUrl: '',
+              extraNote: '',
+            },
+            paymentReports: nextPaymentReports,
           },
-          paymentReports: nextPaymentReports,
-        })
+          { paymentReports: paymentReports || [] },
+        )
         const saved = await api.call<SaveResult>({ module: 'groupbuy', action: 'saveAppData', payload })
         const committed = mutationMode ? applySavedRevisions(nextGroups, saved) : nextGroups
         baseGroupsRef.current = committed

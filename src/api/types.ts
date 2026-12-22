@@ -192,6 +192,15 @@ export type GroupBuyGroup = {
   status: string
   /** 團名、狀態、日期等共同欄位的版本 */
   groupRevision?: string
+  /**
+   * 已結束的團在一般讀取時只回標頭：orders 是空的、沒有圖片與說明。
+   * 要看或要改客訂之前，先用 fetchSlice 把整團讀回來。
+   */
+  ordersOmitted?: boolean
+  /** ordersOmitted 時，這個團實際有幾筆客訂。 */
+  orderCount?: number
+  /** 背景同步回傳整團時帶著；合併後會拿掉。 */
+  ordersComplete?: boolean
   /** 場販或通販（舊資料可能缺省；請在開團專區設定） */
   channel?: GroupBuyChannel | ''
   /**
@@ -299,16 +308,32 @@ export type GroupBuyAppData = {
   bankViewer?: BankViewerPublicMeta
   /** 整包資料版本。儲存時帶回，避免蓋過另一個畫面剛寫入的內容。 */
   dataRevision?: string
-  /** 未隨這次回傳的已結束團數。進行中讀取不會帶出那些團的客訂。 */
+  /** 已結束的團數。一般讀取時這些團只有標頭（ordersOmitted）。 */
   endedGroupCount?: number
+  /** 後端支援的操作等級。2＝局部更新涵蓋建團、刪團與所有團欄位。舊後端沒有這個欄位。 */
+  apiLevel?: number
 }
 
+/** 依 id 增刪清單項目，沒列到的項目後端原樣保留。 */
+export type ListOps<T> = { remove?: string[]; upsert?: T[] }
+
 export type GroupBuySavePayload = {
-  groups: GroupBuyGroup[]
+  /** 只有舊後端的整份儲存會用到。新後端一律走 mutations。 */
+  groups?: GroupBuyGroup[]
   /** 團務儲存會忽略此欄，避免日記帳與團務互相覆蓋 */
   bankJournal?: BankJournalRow[]
-  exchangeRate: number
-  portalConfig: PortalConfig
+  exchangeRate?: number
+  portalConfig?: PortalConfig
+  /** 新後端：付款回報與集運單只送有增刪的項目。 */
+  paymentReportOps?: ListOps<CustomerPaymentReport>
+  consolidationShipmentOps?: ListOps<ConsolidationShipment>
+  /** 新後端：只送有改的共用設定。 */
+  settingsPatch?: {
+    exchangeRate?: number
+    portalConfig?: PortalConfig
+    portalLookupCustomers?: PortalLookupCustomer[]
+    customerBalanceMemos?: SharedCustomerBalanceMemo[]
+  }
   paymentReports?: CustomerPaymentReport[]
   portalLookupCustomers?: PortalLookupCustomer[]
   customerBalanceMemos?: SharedCustomerBalanceMemo[]

@@ -232,6 +232,8 @@ export function buildPaymentNotification(
 }
 
 export function groupOrderCount(g: GroupBuyGroup): number {
+  // 只載入標頭的團（已結束）還沒有 orders，用後端給的筆數。
+  if (g.ordersOmitted) return Number(g.orderCount) || 0
   return (g.orders || []).length
 }
 
