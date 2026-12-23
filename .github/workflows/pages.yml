@@ -34,10 +34,14 @@ jobs:
       - name: Route check
         run: node scripts/verify-app-routes.mjs
 
+      - name: Group data safety tests
+        run: npm run test:data
+
       - name: Build
         run: npm run build
         env:
           VITE_BASE: /
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
           VITE_GAS_URL: ${{ vars.VITE_GAS_URL }}
 
       - name: Reject committed secrets in the bundle

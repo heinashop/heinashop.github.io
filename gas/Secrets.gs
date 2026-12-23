@@ -126,9 +126,6 @@ function heinaClearAdminFail_() {
 }
 
 function heinaAdminLogin_(pl) {
-  if (heinaAdminLocked_()) {
-    return { ok: false, message: '嘗試次數過多，請約 15 分鐘後再試' };
-  }
   var expected = heinaAdminPassword_();
   if (!String(expected).trim()) {
     return {
@@ -138,21 +135,25 @@ function heinaAdminLogin_(pl) {
     };
   }
   var given = pl && pl.password != null ? String(pl.password) : '';
-  if (!given || !heinaSafeEqual_(given, expected)) {
-    var n = heinaNoteAdminFail_();
-    var left = Math.max(0, 5 - n);
+  // Correct credentials always win. A stranger's failed guesses must never lock the owner out.
+  if (given && heinaSafeEqual_(given, expected)) {
+    heinaClearAdminFail_();
+    var issued = heinaIssueAdminToken_(12);
     return {
-      ok: false,
-      message: left ? '密碼錯誤（尚可嘗試 ' + left + ' 次）' : '密碼錯誤次數過多，已鎖定約 15 分鐘'
+      ok: true,
+      token: issued.token,
+      expiresAt: issued.expiresAt,
+      sessionHours: issued.sessionHours
     };
   }
-  heinaClearAdminFail_();
-  var issued = heinaIssueAdminToken_(12);
+  if (heinaAdminLocked_()) {
+    return { ok: false, message: '嘗試次數過多，請約 15 分鐘後再試' };
+  }
+  var n = heinaNoteAdminFail_();
+  var left = Math.max(0, 5 - n);
   return {
-    ok: true,
-    token: issued.token,
-    expiresAt: issued.expiresAt,
-    sessionHours: issued.sessionHours
+    ok: false,
+    message: left ? '密碼錯誤（尚可嘗試 ' + left + ' 次）' : '密碼錯誤次數過多，已鎖定約 15 分鐘'
   };
 }
 

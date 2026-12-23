@@ -47,7 +47,7 @@ function ld_ss_() {
       '找不到試算表：請將 Apps Script「綁定」到目標 Google 試算表（擴充功能 → Apps Script），' +
         '或在指令碼屬性設定 ' +
         LD_PROP_SPREADSHEET_ID +
-        ' 後執行 ld_setSpreadsheetIdForTests_(試算表ID)。'
+        ' 後設定 Apps Script 指令碼屬性。'
     );
   }
   ld_cacheSpreadsheetId_(ss);

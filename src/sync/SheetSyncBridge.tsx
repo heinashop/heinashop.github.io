@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../context/useApi'
 import { isAdminSessionValid } from '../auth/adminSession'
-import { mergeCachedSlice } from '../adapters/gasHttp'
+import { invalidateAppData, mergeCachedSlice } from '../adapters/gasHttp'
 import { syncV50GroupOrdersToDaigou } from '../modules/groupbuy/v50DaigouSync'
-import type { GroupBuyGroup } from '../api/types'
+import type { GroupBuyAppData, GroupBuyGroup } from '../api/types'
+import { noteBackendLevel } from './backendLevel'
 import {
   appliedRevisionNumber,
   isLatestTicket,
@@ -93,24 +94,53 @@ export function SheetSyncBridge() {
       const started = Date.now()
       setState('syncing')
       try {
-        const peek = await api.call<{ dataRevision: string; changes: SheetChange[] }>({
+        const peek = await api.call<{ dataRevision: string; changes: SheetChange[]; apiLevel?: number }>({
           module: 'groupbuy',
           action: 'peekRevision',
         })
         if (!isLatestTicket(mine)) return
-        if (Number(peek.dataRevision) <= appliedRevisionNumber()) {
+        if (peek.apiLevel != null) noteBackendLevel(peek.apiLevel)
+        const applied = appliedRevisionNumber()
+        const latest = Number(peek.dataRevision)
+        // 這個分頁還沒讀過資料時不用同步；頁面自己載入時就會拿到最新的。
+        if (!applied || latest <= applied) {
           setState('idle')
           setMessage('')
           return
         }
-        const newer = (peek.changes || []).filter((change) => Number(change.rev) > appliedRevisionNumber())
-        const groupIds = [...new Set(newer.flatMap((change) => change.groupIds || []))]
-        const orderIds = [...new Set(newer.flatMap((change) => change.orderIds || []))]
-        const slice = await api.call<SheetSlice>({
-          module: 'groupbuy',
-          action: 'fetchSlice',
-          payload: { groupIds, orderIds },
-        })
+        const newer = (peek.changes || []).filter((change) => Number(change.rev) > applied)
+        const logged = new Set(newer.map((change) => Number(change.rev)))
+        let explained = !newer.some((change) => change.full)
+        for (let rev = applied + 1; explained && rev <= latest; rev++) explained = logged.has(rev)
+        let slice: SheetSlice
+        if (explained) {
+          const groupIds = [...new Set(newer.flatMap((change) => change.groupIds || []))]
+          const orderIds = [...new Set(newer.flatMap((change) => change.orderIds || []))]
+          slice = await api.call<SheetSlice>({
+            module: 'groupbuy',
+            action: 'fetchSlice',
+            payload: { groupIds, orderIds },
+          })
+          const removed = newer.flatMap((change) => change.removedGroupIds || [])
+          if (removed.length) slice = { ...slice, missingGroupIds: [...new Set([...(slice.missingGroupIds || []), ...removed])] }
+        } else {
+          // 有變更沒被逐筆記下來（舊版後端的整份儲存、資料包匯入、紀錄已被擠掉）。
+          // 只合併零星幾筆會讓這個畫面以為自己是最新的，所以整份重讀。
+          invalidateAppData()
+          const data = await api.call<GroupBuyAppData>({
+            module: 'groupbuy',
+            action: 'getAppData',
+            payload: { fresh: true },
+          })
+          slice = {
+            dataRevision: String(data.dataRevision ?? peek.dataRevision),
+            groups: data.groups || [],
+            replaceAll: true,
+            paymentReports: data.paymentReports || [],
+            bankJournal: data.bankJournal || [],
+            consolidationShipments: data.consolidationShipments || [],
+          }
+        }
         if (!isLatestTicket(mine) || Number(slice.dataRevision) < appliedRevisionNumber()) return
         publishSheetChange(slice)
         setState('idle')

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { ArrowLeft } from 'lucide-react'
-import type { GroupBuyAppData, GroupBuyChannel, GroupBuySavePayload, PublicGroupCatalogItem } from '../../api/types'
+import type { GroupBuyChannel, PublicGroupCatalogItem } from '../../api/types'
+import { saveGroupChange } from '../../sync/groupWrites'
 import { getAdminToken, isAdminSessionValid } from '../../auth/adminSession'
 import { hasRemoteGas } from '../../config/gasEndpoint'
 import { GroupImageGalleryEditor } from '../../components/groups/GroupImageGalleryEditor'
@@ -121,35 +122,50 @@ export function OpenGroupDetailPage({ embedded = false }: Props) {
     setSaving(true)
     setSaveMsg('')
     try {
-      const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData', payload: { groupScope: 'all' } })
       const imageUrls = form.imageUrls
       const coverImageUrl = primaryGroupImageUrl(imageUrls)
       const channel: GroupBuyChannel | '' =
         form.channel === '場販' || form.channel === '通販' ? form.channel : ''
-      const groups = (data.groups || []).map((g) => {
-        if (g.id !== group.id) return g
-        return {
-          ...g,
-          name,
-          description: form.description.trim(),
-          imageUrls,
-          coverImageUrl,
-          closingDate: form.closingDate,
-          officialShipDate: form.officialShipDate.trim(),
-          status: normalizeGroupStatus(form.status),
-          remarks: form.remarks.trim(),
-          channel,
-          /** 場販不進團務管理 */
-          ...(channel === '場販' ? { opsActive: false as const } : {}),
-        }
-      })
-      const payload: GroupBuySavePayload = {
-        groups,
-        bankJournal: data.bankJournal || [],
-        exchangeRate: data.exchangeRate ?? 0.22,
-        portalConfig: data.portalConfig,
+      // 表單是用開啟當時的資料帶出來的。只把這次真的改過的欄位寫回去，
+      // 沒動的欄位（例如團務管理那邊剛改的狀態）不會被表單裡的舊值蓋掉。
+      const opened = toEditForm(group)
+      const edited = {
+        ...(name !== opened.name.trim() ? { name } : {}),
+        ...(form.description.trim() !== opened.description.trim() ? { description: form.description.trim() } : {}),
+        ...(JSON.stringify(imageUrls) !== JSON.stringify(opened.imageUrls) ? { imageUrls, coverImageUrl } : {}),
+        ...(form.closingDate !== opened.closingDate ? { closingDate: form.closingDate } : {}),
+        ...(form.officialShipDate.trim() !== opened.officialShipDate.trim()
+          ? { officialShipDate: form.officialShipDate.trim() }
+          : {}),
+        ...(form.status !== opened.status ? { status: normalizeGroupStatus(form.status) } : {}),
+        ...(form.remarks.trim() !== opened.remarks.trim() ? { remarks: form.remarks.trim() } : {}),
+        ...(channel !== opened.channel ? { channel } : {}),
       }
-      await api.call({ module: 'groupbuy', action: 'saveAppData', payload })
+      let blocked = ''
+      let opsActiveAfter = group.opsActive
+      await saveGroupChange(api, (groups) =>
+        groups.map((g) => {
+          if (g.id !== group.id) return g
+          const orderCount = (g.orders || []).length
+          if ('channel' in edited && channel === '場販' && orderCount > 0) {
+            // 場販不進團務管理。已經有客訂的團改成場販，客訂會從團務管理看不到，所以不讓它這樣改。
+            blocked = `這個團在團務管理已有 ${orderCount} 筆客訂，不能改成場販。`
+            return g
+          }
+          const next = { ...g, ...edited }
+          if ('channel' in edited) {
+            if (channel === '場販') next.opsActive = false
+            // 從場販改回通販：原本就有客訂的團直接回到團務管理。
+            else if (channel === '通販' && orderCount > 0) next.opsActive = true
+          }
+          opsActiveAfter = next.opsActive
+          return next
+        }),
+      )
+      if (blocked) {
+        setSaveMsg(blocked)
+        return
+      }
       const updated: PublicGroupCatalogItem = {
         ...group,
         name,
@@ -161,7 +177,7 @@ export function OpenGroupDetailPage({ embedded = false }: Props) {
         status: normalizeGroupStatus(form.status),
         remarks: form.remarks.trim(),
         channel,
-        ...(channel === '場販' ? { opsActive: false } : {}),
+        opsActive: opsActiveAfter,
       }
       setGroup(updated)
       setForm(toEditForm(updated))
@@ -190,18 +206,9 @@ export function OpenGroupDetailPage({ embedded = false }: Props) {
     setSaving(true)
     setSaveMsg('')
     try {
-      const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData', payload: { groupScope: 'all' } })
-      const groups = (data.groups || []).map((g) => {
-        if (g.id !== group.id) return g
-        return { ...g, opsActive: true, portalListed: true, channel: '通販' as const }
-      })
-      const payload: GroupBuySavePayload = {
-        groups,
-        bankJournal: data.bankJournal || [],
-        exchangeRate: data.exchangeRate ?? 0.22,
-        portalConfig: data.portalConfig,
-      }
-      await api.call({ module: 'groupbuy', action: 'saveAppData', payload })
+      await saveGroupChange(api, (groups) =>
+        groups.map((g) => (g.id === group.id ? { ...g, opsActive: true, portalListed: true, channel: '通販' as const } : g)),
+      )
       setGroup({ ...group, opsActive: true, portalListed: true, channel: '通販' })
       setSaveMsg('已成團，正在前往團務管理…')
       navigate(`/groups?group=${encodeURIComponent(group.id)}`)

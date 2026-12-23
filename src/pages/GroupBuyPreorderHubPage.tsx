@@ -19,7 +19,8 @@ import {
 import { PageHeader, Btn, Modal } from '../components/ui'
 import { PageLayout } from '../components/app/PageLayout'
 import { useApi } from '../context/useApi'
-import { isSheetEditing, mergeGroupList } from '../sync/sheetSync'
+import { isSheetEditing, mergeSliceGroups } from '../sync/sheetSync'
+import { fetchEndedGroups, hasGroupHeaders } from '../sync/groupHydration'
 import { useRemoteSlice } from '../sync/SheetSyncBridge'
 import { applySavedRevisions, buildGroupSavePayload, type SaveResult } from '../sync/groupSave'
 import { summarizePendingBalance } from '../daigou/commercialDashboard'
@@ -90,11 +91,8 @@ export function GroupBuyPreorderHubPage() {
   const baseGroupsRef = useRef<GroupBuyGroup[]>([])
   useRemoteSlice((slice) => {
     if (isSheetEditing()) return
-    if (slice.groups) {
-      const incoming = slice.groups as GroupBuyGroup[]
-      setGroups((prev) => mergeGroupList(prev, incoming))
-      baseGroupsRef.current = mergeGroupList(baseGroupsRef.current, incoming)
-    }
+    setGroups((prev) => mergeSliceGroups(prev, slice))
+    baseGroupsRef.current = mergeSliceGroups(baseGroupsRef.current, slice)
     if (slice.bankJournal) setBankJournal(slice.bankJournal as GroupBuyAppData['bankJournal'])
     if (slice.paymentReports) setPaymentReports(slice.paymentReports as GroupBuyAppData['paymentReports'])
   })
@@ -159,13 +157,10 @@ export function GroupBuyPreorderHubPage() {
     setLoading(true)
     try {
       const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData' })
-      const incoming = data.groups || []
-      const keptEnded = baseGroupsRef.current.filter((g) => normalizeGroupStatus(g.status) === '已結束')
-      const ids = new Set(incoming.map((g) => g.id))
-      const merged = [...incoming, ...keptEnded.filter((g) => !ids.has(g.id))]
+      const merged = data.groups || []
       setGroups(merged)
       baseGroupsRef.current = merged
-      for (const g of merged) syncV50GroupOrdersToDaigou(g)
+      for (const g of merged) if (!g.ordersOmitted) syncV50GroupOrdersToDaigou(g)
       reconcileShippingQueueFromDaigou()
       setBankJournal(data.bankJournal || [])
       setPaymentReports(data.paymentReports || [])
@@ -211,7 +206,9 @@ export function GroupBuyPreorderHubPage() {
           },
           paymentReports: nextPaymentReports,
         }
-        const { payload, mutationMode } = buildGroupSavePayload(baseGroupsRef.current, nextGroups, extra)
+        const { payload, mutationMode } = buildGroupSavePayload(baseGroupsRef.current, nextGroups, extra, {
+          paymentReports: paymentReports || [],
+        })
         const saved = await api.call<SaveResult>({ module: 'groupbuy', action: 'saveAppData', payload })
         const committed = mutationMode ? applySavedRevisions(nextGroups, saved) : nextGroups
         baseGroupsRef.current = committed
@@ -375,25 +372,17 @@ export function GroupBuyPreorderHubPage() {
   }
 
   async function openExcel(mode: 'export' | 'exportFull' | 'exportInfo' | 'import') {
-    if ((mode === 'exportFull' || mode === 'exportInfo') && !groups.some((g) => normalizeGroupStatus(g.status) === '已結束')) {
+    // 匯出與匯入都要比對每一團的客訂。已結束的團平常只有標頭，先整團讀回來，
+    // 否則匯入時會對不到同名的團而另外新建一個。
+    if (hasGroupHeaders(baseGroupsRef.current)) {
       try {
-        const data = await api.call<GroupBuyAppData>({
-          module: 'groupbuy',
-          action: 'getAppData',
-          payload: { groupScope: 'ended', fresh: true },
-        })
-        const incoming = data.groups || []
-        if (incoming.length) {
-          setGroups((prev) => {
-            const ids = new Set(prev.map((g) => g.id))
-            return [...prev, ...incoming.filter((g) => !ids.has(g.id))]
-          })
-          const ids = new Set(baseGroupsRef.current.map((g) => g.id))
-          baseGroupsRef.current = [...baseGroupsRef.current, ...incoming.filter((g) => !ids.has(g.id))]
-        }
+        const slice = await fetchEndedGroups(api)
+        setGroups((prev) => mergeSliceGroups(prev, slice))
+        baseGroupsRef.current = mergeSliceGroups(baseGroupsRef.current, slice)
       } catch (e) {
         console.error(e)
-        setStatusMsg('讀取已結束團務失敗')
+        setStatusMsg('讀取已結束團務失敗，請再試一次')
+        return
       }
     }
     setExcelModal(mode)

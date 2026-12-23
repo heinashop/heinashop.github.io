@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { RefreshCw, RotateCcw, Search, Trash2 } from 'lucide-react'
 import { Btn, Card, PageHeader } from '../components/ui'
 import { useApi } from '../context/useApi'
-import { isSheetEditing, mergeGroupList } from '../sync/sheetSync'
+import { isSheetEditing, mergeSliceGroups } from '../sync/sheetSync'
 import { useRemoteSlice } from '../sync/SheetSyncBridge'
 import type {
   ConfirmPaymentReportPayload,
@@ -127,7 +127,7 @@ export function PaymentReportPage() {
   const [supplementingId, setSupplementingId] = useState<string | null>(null)
   useRemoteSlice((slice) => {
     if (isSheetEditing() || confirmingId || supplementingId) return
-    if (slice.groups) setGroups((prev) => mergeGroupList(prev || [], slice.groups as GroupBuyAppData['groups']))
+    setGroups((prev) => mergeSliceGroups(prev || [], slice))
     if (slice.paymentReports) setPaymentReports(slice.paymentReports as GroupBuyAppData['paymentReports'])
   })
   const [bankByReport, setBankByReport] = useState<Record<string, string>>({})

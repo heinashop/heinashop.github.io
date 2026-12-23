@@ -1,0 +1,14 @@
+{
+  "note": "gas/*.gs 的雜湊，產生 business.mjs 時記錄。不含私人資料。",
+  "sha256": {
+    "Secrets.gs": "e467a15e613e8bbc496979bc850c5500b1b0ea86c97073741206c79025e01dfe",
+    "GroupBuy.gs": "6926578990c30d737f69ebbeefd228d43bd010f51c61db95f297e64dbbe6e1f3",
+    "GroupStore.gs": "4c709bcb3b1ac9f880435895fe46706bb88f8b5b59a7678d4dfb6c1c0ae6b505",
+    "HeinaSafety.gs": "ea09d903fbe21842011ddffac5b964ae6705be554f014584ec6dad54c42754a3",
+    "Ledger.gs": "5be09391590ea914566e95d018e4aaaafb531a00e33961b22a5312c9ea58f80c",
+    "Preorder.gs": "faa1c63c2a7dfc447cfc1a2309ff8ce37a1c65ef9f387647fb5a86e1ba1cc6e9",
+    "SystemHub.gs": "8a6366893a03e380f243828a11f530d476abd9eb2b34fc40c07220c31e3c8352",
+    "Storefront.gs": "72eeb1e958f645dca92dcd9a42f041eb99ff044c5ca65ba47b02085dc79dd605",
+    "Web.gs": "4d9b7d59dca6b069cfac9b30ff26604f9419bf909e472da7b70a48426eb45020"
+  }
+}

@@ -2,7 +2,8 @@ import type { UnifiedClient } from '../api/client'
 import type { GroupBuyAppData, UnifiedRequest } from '../api/types'
 import { attachAdminToken } from '../auth/attachAdminToken'
 import { gasWebAppUrl, hasRemoteGas } from '../config/gasEndpoint'
-import { noteAppliedRevision } from '../sync/sheetSync'
+import { backendSupportsScopedSave, noteBackendLevel } from '../sync/backendLevel'
+import { mergeSliceGroups, noteAppliedRevision, noteOwnSave, type SheetSlice } from '../sync/sheetSync'
 
 export { hasRemoteGas }
 
@@ -131,6 +132,10 @@ let lastDataRevision: string | null = null
 const appDataFlights = new Map<string, Promise<GroupBuyAppData>>()
 let publicGroupsCache: { at: number; data: unknown } | null = null
 let mutationFlight = false
+/** 後端還沒更新到支援「已結束的團回標頭」時為 true。 */
+let legacyBackend = false
+
+export { backendSupportsScopedSave }
 
 function payloadRecord(payload: unknown): Record<string, unknown> | null {
   if (!payload || typeof payload !== 'object') return null
@@ -155,43 +160,47 @@ function storeCache(scope: 'active' | 'ended' | 'all', cache: AppDataCache) {
   else appDataCache = cache
 }
 
-export function mergeCachedSlice(slice: {
-  dataRevision?: string
-  groups?: Array<{ id: string; orders?: Array<{ id: string }> }>
-  paymentReports?: unknown[]
-  bankJournal?: unknown[]
-}) {
+/** 讓下一次讀取重新向後端要資料。 */
+export function invalidateAppData() {
+  appDataCache = null
+  endedDataCache = null
+  allDataCache = null
+  appDataFlights.clear()
+  publicGroupsCache = null
+}
+
+/**
+ * 把背景同步的結果併進一般讀取的快取。
+ * 「全部」與「已結束」兩份快取直接丟掉，下次要用時重讀，不留一份沒跟上的舊資料給整份儲存用。
+ */
+export function mergeCachedSlice(slice: SheetSlice) {
   if (slice.dataRevision != null) {
     lastDataRevision = String(slice.dataRevision)
     noteAppliedRevision(lastDataRevision)
   }
+  endedDataCache = null
+  allDataCache = null
+  publicGroupsCache = null
   if (!appDataCache) return
   const data = appDataCache.data
-  if (slice.groups) {
-    const map = new Map((data.groups || []).map((group) => [group.id, { ...group, orders: [...(group.orders || [])] }]))
-    for (const group of slice.groups as GroupBuyAppData['groups']) {
-      const current = map.get(group.id)
-      if (!current) {
-        map.set(group.id, group)
-        continue
-      }
-      const orders = [...(current.orders || [])]
-      for (const order of group.orders || []) {
-        const index = orders.findIndex((item) => item.id === order.id)
-        if (index >= 0) orders[index] = { ...orders[index], ...order }
-        else orders.push(order)
-      }
-      map.set(group.id, { ...current, ...group, orders })
-    }
-    data.groups = [...map.values()]
+  if (slice.groups || slice.missingGroupIds || slice.missingOrderIds) {
+    data.groups = mergeSliceGroups(data.groups || [], slice)
   }
   if (slice.paymentReports) data.paymentReports = slice.paymentReports as GroupBuyAppData['paymentReports']
   if (slice.bankJournal) data.bankJournal = slice.bankJournal as GroupBuyAppData['bankJournal']
+  if (slice.consolidationShipments) {
+    data.consolidationShipments = slice.consolidationShipments as GroupBuyAppData['consolidationShipments']
+  }
   appDataCache = { revision: lastDataRevision || appDataCache.revision, data }
 }
 
-export function createGasHttpClient(): UnifiedClient {
-  const url = gasWebAppUrl()
+export function createGasHttpClient(options?: {
+  url: string
+  send: <T>(url: string, req: UnifiedRequest) => Promise<T>
+  allowJsonp: boolean
+}): UnifiedClient {
+  const url = options?.url || gasWebAppUrl()
+  const send = options?.send || postCall
   return {
     async call<T>(req: UnifiedRequest): Promise<T> {
       if (!url) throw new Error('尚未設定 VITE_GAS_URL')
@@ -201,6 +210,15 @@ export function createGasHttpClient(): UnifiedClient {
         const pl = payloadRecord(bodyReq.payload) || {}
         if (pl.groupScope !== 'active' && pl.groupScope !== 'ended' && pl.groupScope !== 'all') {
           bodyReq = { ...bodyReq, payload: { ...pl, groupScope: 'active' } }
+        }
+        const asked = payloadRecord(bodyReq.payload) || {}
+        if (asked.groupScope === 'active') {
+          // 新後端：已結束的團也回標頭，管理畫面才不會整團看不到。
+          // 舊後端不認得這個參數，會把已結束的團整個略過，所以改成讀全部。
+          bodyReq = {
+            ...bodyReq,
+            payload: legacyBackend ? { ...asked, groupScope: 'all' } : { ...asked, endedHeaders: true },
+          }
         }
       }
       const scope = groupScopeOf(bodyReq.payload)
@@ -219,7 +237,9 @@ export function createGasHttpClient(): UnifiedClient {
       }
 
       if (mutate) {
-        const revision = lastDataRevision || appDataCache?.revision || ''
+        // 整份儲存若是從剛讀回來的資料組出來的，呼叫端會自己帶那份資料的版本。
+        const own = payloadRecord(bodyReq.payload)?.dataRevision
+        const revision = own != null && String(own) !== '' ? String(own) : lastDataRevision || appDataCache?.revision || ''
         if (!revision) throw new Error('缺少資料版本，請重新載入後再儲存')
         bodyReq = {
           ...bodyReq,
@@ -232,13 +252,26 @@ export function createGasHttpClient(): UnifiedClient {
         try {
           let data: T
           try {
-            data = await postCall<T>(url, bodyReq)
+            data = await send<T>(url, bodyReq)
           } catch (err) {
-            if (!canUseJsonp(bodyReq) || !shouldTryJsonp(err)) throw err
+            if (options?.allowJsonp === false || !canUseJsonp(bodyReq) || !shouldTryJsonp(err)) throw err
             data = await jsonpCall<T>(url, bodyReq)
+          }
+          if (readApp && scope === 'active' && !legacyBackend && Number((data as GroupBuyAppData).apiLevel || 0) < 2) {
+            // 後端還是舊版：它剛才沒有回傳已結束的團。記下來，改讀全部再回傳。
+            legacyBackend = true
+            noteBackendLevel(0)
+            data = await send<T>(url, {
+              ...bodyReq,
+              payload: { ...(payloadRecord(bodyReq.payload) || {}), groupScope: 'all', endedHeaders: undefined },
+            })
           }
           if (readApp) {
             const packed = data as GroupBuyAppData
+            if (Number(packed.apiLevel || 0) >= 2) {
+              legacyBackend = false
+              noteBackendLevel(packed.apiLevel)
+            }
             const incomingRevision = String(packed.dataRevision ?? '0')
             const knownRevision = lastDataRevision
             const stale =
@@ -249,7 +282,7 @@ export function createGasHttpClient(): UnifiedClient {
             if (stale) {
               const known = cacheFor(scope)
               if (known) return known.data as T
-              const retry = await postCall<T>(url, bodyReq)
+              const retry = await send<T>(url, bodyReq)
               const retryPacked = retry as GroupBuyAppData
               const retryRevision = String(retryPacked.dataRevision ?? '0')
               if (Number(retryRevision) < Number(knownRevision || '0')) {
@@ -269,13 +302,11 @@ export function createGasHttpClient(): UnifiedClient {
             const saved = data as { dataRevision?: string }
             if (saved && saved.dataRevision != null) {
               lastDataRevision = String(saved.dataRevision)
-              noteAppliedRevision(lastDataRevision)
+              // 背景同步的進度只在「剛好接著上一版」時才往前。
+              // 中間如果夾著別的畫面的變更，留給下一次同步把那幾版補回來，不能直接跳過。
+              noteOwnSave(lastDataRevision)
             }
-            appDataCache = null
-            endedDataCache = null
-            allDataCache = null
-            appDataFlights.clear()
-            publicGroupsCache = null
+            invalidateAppData()
           }
           return data
         } finally {

@@ -1,26 +1,12 @@
 /**
  * 合併 gas/*.gs → deploy/apps-script-bundle/Code.gs，並加上「複製到 Apps Script」區塊標記。
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { PRODUCTION_FILES, assertProductionSafe, productionSource, repoRoot } from './gas-sources.mjs'
 
-const root = resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
-const gasDir = resolve(root, 'gas')
-const outDir = resolve(root, 'deploy', 'apps-script-bundle')
+const outDir = resolve(repoRoot, 'deploy', 'apps-script-bundle')
 const outFile = resolve(outDir, 'Code.gs')
-
-const parts = [
-  'Secrets.gs',
-  'GroupBuy.gs',
-  'Ledger.gs',
-  'LedgerSelfTest.gs',
-  'Preorder.gs',
-  'OnOpen.gs',
-  'SystemHub.gs',
-  'Storefront.gs',
-  'Web.gs',
-]
 
 const START =
   '/**\n' +
@@ -41,9 +27,8 @@ const END =
   ' * =============================================================================\n' +
   ' */\n'
 
-const body = parts
-  .map((name) => readFileSync(resolve(gasDir, name), 'utf8').replace(/^\uFEFF/, ''))
-  .join(SEP)
+const body = PRODUCTION_FILES.map(productionSource).join(SEP)
+assertProductionSafe(body, 'Apps Script 部署包')
 
 if (!existsSync(outDir)) {
   mkdirSync(outDir, { recursive: true })

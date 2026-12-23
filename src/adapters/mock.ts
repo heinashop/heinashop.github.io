@@ -1,4 +1,7 @@
 import type { UnifiedClient } from '../api/client'
+import type { GroupBuyGroup, ListOps } from '../api/types'
+import { noteBackendLevel } from '../sync/backendLevel'
+import type { OrderMutation } from '../sync/groupSave'
 import type {
   CustomerLookupMatch,
   GroupBuyAppData,
@@ -151,6 +154,58 @@ function spotToPublic(p: SpotProduct | PublicSpotProduct): PublicSpotProduct {
   }
 }
 
+const MOCK_API_LEVEL = 2
+
+function applyMockListOps<T extends { id: string }>(list: T[], ops?: ListOps<T>): T[] {
+  if (!ops) return list
+  const gone = new Set(ops.remove || [])
+  const out = list.filter((item) => !gone.has(item.id))
+  for (const item of ops.upsert || []) {
+    const at = out.findIndex((x) => x.id === item.id)
+    if (at >= 0) out[at] = item
+    else out.unshift(item)
+  }
+  return out
+}
+
+/** 本機預覽的儲存規則與正式後端一致：只動被點名的團，刪團要明確指定。 */
+function applyMockGroupSave(current: GroupBuyGroup[], p: GroupBuySavePayload): GroupBuyGroup[] {
+  let groups = current.map((g) => ({ ...g, orders: [...(g.orders || [])] }))
+  if (!p.mutations) {
+    const removed = new Set(p.removedGroupIds || [])
+    for (const g of p.groups || []) {
+      const at = groups.findIndex((x) => x.id === g.id)
+      const next = g.ordersOmitted && at >= 0 ? { ...groups[at], ...g, orders: groups[at].orders, ordersOmitted: undefined } : g
+      if (at >= 0) groups[at] = next
+      else groups.push(next)
+    }
+    return groups.filter((g) => !removed.has(g.id))
+  }
+  for (const m of p.mutations as OrderMutation[]) {
+    if (m.op === 'createGroup') {
+      if (!groups.some((g) => g.id === m.group.id)) groups.unshift({ ...m.group, orders: [...(m.group.orders || [])] })
+    } else if (m.op === 'deleteGroup') {
+      groups = groups.filter((g) => g.id !== m.groupId)
+    } else if (m.op === 'patchGroup') {
+      groups = groups.map((g) => (g.id === m.groupId ? ({ ...g, ...m.fields } as GroupBuyGroup) : g))
+    } else if (m.op === 'upsertOrder') {
+      groups = groups.map((g) => {
+        const rest = g.orders.filter((o) => o.id !== m.order.id)
+        if (g.id !== m.groupId) return rest.length === g.orders.length ? g : { ...g, orders: rest }
+        const at = g.orders.findIndex((o) => o.id === m.order.id)
+        const orders = [...g.orders]
+        if (at >= 0) orders[at] = m.order
+        else orders.unshift(m.order)
+        return { ...g, orders }
+      })
+    } else if (m.op === 'deleteOrder') {
+      const moved = (p.mutations as OrderMutation[]).some((x) => x.op === 'upsertOrder' && x.order.id === m.orderId)
+      if (!moved) groups = groups.map((g) => ({ ...g, orders: g.orders.filter((o) => o.id !== m.orderId) }))
+    }
+  }
+  return groups
+}
+
 export function createMockClient(): UnifiedClient {
   return {
     async call<T>(req: UnifiedRequest): Promise<T> {
@@ -168,11 +223,35 @@ export function createMockClient(): UnifiedClient {
       if (module === 'groupbuy') {
         if (action === 'getAppData') {
           const data = toPublicGroupBuyData(loadGroupBuyStored())
-          const scope = String((payload as { groupScope?: string } | undefined)?.groupScope || 'all')
-          if (scope === 'all') return data as T
+          // 與正式後端同一套規則：一般讀取時，已結束的團只回標頭。
+          noteBackendLevel(MOCK_API_LEVEL)
+          const pl = (payload || {}) as { groupScope?: string; endedHeaders?: boolean }
+          const scope = String(pl.groupScope || 'all')
           const ended = data.groups.filter((g) => g.status === '已結束')
-          const groups = scope === 'ended' ? ended : data.groups.filter((g) => g.status !== '已結束')
-          return { ...data, groups, endedGroupCount: ended.length } as T
+          const base = { ...data, endedGroupCount: ended.length, apiLevel: MOCK_API_LEVEL }
+          if (scope === 'ended') return { ...base, groups: ended } as T
+          if (scope !== 'active') return base as T
+          const groups = data.groups
+            .filter((g) => g.status !== '已結束' || pl.endedHeaders)
+            .map((g) =>
+              g.status !== '已結束'
+                ? g
+                : { ...g, orders: [], orderCount: (g.orders || []).length, imageUrls: [], coverImageUrl: '', description: '', ordersOmitted: true },
+            )
+          return { ...base, groups } as T
+        }
+        if (action === 'fetchSlice') {
+          const pl = (payload || {}) as { groupIds?: string[]; orderIds?: string[] }
+          const data = toPublicGroupBuyData(loadGroupBuyStored())
+          const wanted = new Set(pl.groupIds || [])
+          const groups = data.groups.filter((g) => wanted.has(g.id)).map((g) => ({ ...g, ordersComplete: true }))
+          const found = new Set(groups.map((g) => g.id))
+          return {
+            dataRevision: '0',
+            groups,
+            missingGroupIds: (pl.groupIds || []).filter((id) => !found.has(id)),
+            missingOrderIds: [],
+          } as T
         }
         if (action === 'publicBootstrap') {
           const data = loadGroupBuyStored()
@@ -320,21 +399,24 @@ export function createMockClient(): UnifiedClient {
         if (action === 'saveAppData') {
           const p = payload as GroupBuySavePayload
           const existing = loadGroupBuyStored()
+          const patch = p.settingsPatch || {}
           persistGroupBuy({
-            groups: p.groups,
+            groups: applyMockGroupSave(existing.groups || [], p),
             bankJournal: existing.bankJournal || [],
-            exchangeRate: p.exchangeRate,
-            portalConfig: { ...defaultPortal, ...p.portalConfig },
-            paymentReports: p.paymentReports ?? existing.paymentReports ?? [],
+            exchangeRate: patch.exchangeRate ?? p.exchangeRate ?? existing.exchangeRate,
+            portalConfig: { ...defaultPortal, ...existing.portalConfig, ...p.portalConfig, ...patch.portalConfig },
+            paymentReports: applyMockListOps(p.paymentReports ?? existing.paymentReports ?? [], p.paymentReportOps),
             portalLookupCustomers:
-              p.portalLookupCustomers ?? existing.portalLookupCustomers ?? [],
+              patch.portalLookupCustomers ?? p.portalLookupCustomers ?? existing.portalLookupCustomers ?? [],
             customerBalanceMemos:
-              p.customerBalanceMemos ?? existing.customerBalanceMemos ?? [],
-            consolidationShipments:
+              patch.customerBalanceMemos ?? p.customerBalanceMemos ?? existing.customerBalanceMemos ?? [],
+            consolidationShipments: applyMockListOps(
               p.consolidationShipments ?? existing.consolidationShipments ?? [],
+              p.consolidationShipmentOps,
+            ),
             bankViewerFull: existing.bankViewerFull,
           })
-          return { status: 'success' } as T
+          return { status: 'success', apiLevel: MOCK_API_LEVEL } as T
         }
         if (action === 'saveBankJournal') {
           const p = payload as SaveBankJournalPayload

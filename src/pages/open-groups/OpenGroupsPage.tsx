@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import type { GroupBuyAppData, GroupBuyGroup, GroupBuySavePayload, PublicGroupCatalogItem } from '../../api/types'
+import type { GroupBuyGroup, PublicGroupCatalogItem } from '../../api/types'
+import { saveGroupChange, savePortalConfig } from '../../sync/groupWrites'
 import { getAdminToken, isAdminSessionValid } from '../../auth/adminSession'
 import { hasRemoteGas } from '../../config/gasEndpoint'
 import { useApi } from '../../context/useApi'
@@ -96,24 +97,7 @@ export function OpenGroupsPage({ embedded = false, variant = 'public' }: Props) 
     setPinSaving(true)
     setPinMsg('')
     try {
-      const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData', payload: { groupScope: 'all' } })
-      const payload: GroupBuySavePayload = {
-        groups: data.groups || [],
-        bankJournal: data.bankJournal || [],
-        exchangeRate: data.exchangeRate ?? 0.22,
-        portalConfig: {
-          ...(data.portalConfig || {
-            title: '',
-            intro: '',
-            websiteUrl: '',
-            groupUrl: '',
-            extraNote: '',
-          }),
-          homeOpenGroupIds: next,
-        },
-        paymentReports: data.paymentReports,
-      }
-      await api.call({ module: 'groupbuy', action: 'saveAppData', payload })
+      await savePortalConfig(api, (current) => ({ ...current, homeOpenGroupIds: next }))
       setHomePins(next)
       setPinMsg(
         next.length
@@ -180,7 +164,6 @@ export function OpenGroupsPage({ embedded = false, variant = 'public' }: Props) 
           : '通販'
     setCreating(true)
     try {
-      const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData', payload: { groupScope: 'all' } })
       const today = localTodayIso()
       const id = `g_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`
       const ng: GroupBuyGroup = {
@@ -206,13 +189,7 @@ export function OpenGroupsPage({ embedded = false, variant = 'public' }: Props) 
         remarks: '',
         orders: [],
       }
-      const payload: GroupBuySavePayload = {
-        groups: [ng, ...(data.groups || [])],
-        bankJournal: data.bankJournal || [],
-        exchangeRate: data.exchangeRate ?? 0.22,
-        portalConfig: data.portalConfig,
-      }
-      await api.call({ module: 'groupbuy', action: 'saveAppData', payload })
+      await saveGroupChange(api, (groups) => [ng, ...groups])
       navigate(`/open-groups/${encodeURIComponent(id)}?manage=1&edit=1`)
     } catch (e) {
       console.error(e)

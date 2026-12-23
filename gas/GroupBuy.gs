@@ -107,34 +107,8 @@ function gb_getGroupSetting_(groupId, suffix) {
   return String(cache.map[key] || '');
 }
 
-function gb_setGroupCreditCard_(groupId, card) {
-  var key = 'gb_card_' + String(groupId || '');
-  gb_upsertSetting_(SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS), key, String(card || ''));
-}
-
 function gb_getGroupPortalField_(groupId, field) {
   return gb_getGroupSetting_(groupId, field);
-}
-
-function gb_setGroupPortalFields_(group) {
-  var sh = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
-  var id = String(group.id || '');
-  var imageUrls = group.imageUrls || [];
-  if ((!imageUrls || !imageUrls.length) && group.coverImageUrl) {
-    imageUrls = [String(group.coverImageUrl)];
-  }
-  var cover = String(group.coverImageUrl || (imageUrls.length ? imageUrls[0] : '') || '');
-  gb_upsertSetting_(sh, 'gb_description_' + id, String(group.description || ''));
-  gb_upsertSetting_(sh, 'gb_coverImage_' + id, cover.length > 49000 ? '' : cover);
-  gb_upsertSetting_(sh, 'gb_remarks_' + id, String(group.remarks || ''));
-  gb_upsertSetting_(sh, 'gb_channel_' + id, String(group.channel || ''));
-  if (group.opsActive === false) gb_upsertSetting_(sh, 'gb_opsActive_' + id, '0');
-  else gb_upsertSetting_(sh, 'gb_opsActive_' + id, '1');
-  if (group.portalListed === false) gb_upsertSetting_(sh, 'gb_portalListed_' + id, '0');
-  else gb_upsertSetting_(sh, 'gb_portalListed_' + id, '1');
-  gb_upsertSetting_(sh, 'gb_stockAlert_' + id, group.stockAlert ? '1' : '0');
-  gb_upsertSetting_(sh, 'gb_stockAlertNote_' + id, String(group.stockAlertNote || ''));
-  gb_writeGroupImages_(sh, id, imageUrls);
 }
 
 /** 每張圖單獨一格，避免 JSON 陣列超過試算表 5 萬字元上限 */
@@ -196,6 +170,7 @@ function gb_attachGroupPortalFields_(group) {
   group.imageUrls = gb_readGroupImages_(id, group.coverImageUrl);
   if (!group.coverImageUrl && group.imageUrls.length) group.coverImageUrl = group.imageUrls[0];
   group.remarks = gb_getGroupPortalField_(id, 'remarks');
+  group.privateNote = gb_getGroupPortalField_(id, 'privateNote');
   var ch = String(gb_getGroupPortalField_(id, 'channel') || '').trim();
   if (ch === '市場飯') ch = '場販';
   group.channel = (ch === '場販' || ch === '通販') ? ch : '';
@@ -232,12 +207,6 @@ function gb_getGroupPurchaseCosts_(groupId, logisticsId) {
     logisticsId: logistics,
     weight: weight
   }];
-}
-
-function gb_setGroupCostFields_(group) {
-  var sh = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
-  var id = String(group.id || '');
-  gb_upsertSetting_(sh, 'gb_purchaseCosts_' + id, JSON.stringify(group.purchaseCosts || []));
 }
 
 function gb_isLegacyRow_(r) {
@@ -379,50 +348,6 @@ function gb_buildPortalConfigFromSettings_(settings) {
   return pc;
 }
 
-function gb_fetchAllData_() {
-  gb_initSheets_();
-  var ss = SpreadsheetApp.getActive();
-  var orderSheet = ss.getSheetByName(GB_SHEET_ORDERS);
-  var journalSheet = ss.getSheetByName(GB_SHEET_JOURNAL);
-  var settingsSheet = ss.getSheetByName(GB_SHEET_SETTINGS);
-
-  var groupsMap = {};
-  var last = orderSheet.getLastRow();
-  var rows = last > 1 ? orderSheet.getRange(2, 1, last, GB_COLS).getValues() : [];
-
-  for (var i = 0; i < rows.length; i++) {
-    if (gb_isLegacyRow_(rows[i])) gb_legacyUnflattenRow_(rows[i], groupsMap);
-    else gb_v50UnflattenRow_(rows[i], groupsMap);
-  }
-
-  var journalRows = journalSheet.getLastRow() > 1
-    ? journalSheet.getRange(2, 1, journalSheet.getLastRow(), 7).getValues()
-    : [];
-  var bankJournal = journalRows.map(function (r) {
-    var note = String(r[6] || '');
-    var m = note.match(/#(\d{5})/) || note.match(/後五碼\s*(\d{5})/);
-    return { id: r[0], date: r[1], bank: r[2], type: r[3], amount: r[4], category: r[5], note: note, lastFive: m ? m[1] : '' };
-  });
-
-  var settings = gb_loadSettingsMap_(settingsSheet).map;
-  var exchangeRate = settings.exchangeRate ? Number(settings.exchangeRate) : 0.22;
-  var portalConfig = gb_buildPortalConfigFromSettings_(settings);
-
-  var bankViewerCfg = gb_migrateBankPassword_(settingsSheet, settings, gb_readBankViewerConfig_(settings));
-  return {
-    groups: Object.keys(groupsMap).map(function (k) { return groupsMap[k]; }),
-    bankJournal: bankJournal,
-    exchangeRate: exchangeRate,
-    portalConfig: portalConfig,
-    paymentReports: gb_readPaymentReports_(settings),
-    portalLookupCustomers: gb_readPortalLookupCustomers_(settings),
-    customerBalanceMemos: gb_readCustomerBalanceMemos_(settings),
-    consolidationShipments: gb_readConsolidationShipments_(settings),
-    bankViewer: gb_bankViewerPublicMeta_(bankViewerCfg),
-    dataRevision: String(settings.gb_dataRevision || '0')
-  };
-}
-
 function gb_publicGroupCatalog_() {
   var all = gb_fetchAllData_();
   var groups = [];
@@ -465,10 +390,13 @@ function gb_syncPortalLookupCustomers_(pl) {
 function gb_customerLookup_(pl) {
   var rawQ = pl && pl.customerName ? String(pl.customerName).trim() : '';
   var lookupPin = pl && pl.lookupPin != null ? String(pl.lookupPin) : '';
+  if (rawQ && gb_authThrottleLocked_('lookup', rawQ)) {
+    return { portalConfig: {}, matches: [], lookupError: '嘗試次數過多，請約 15 分鐘後再試' };
+  }
   var all = gb_fetchAllData_();
   var portalConfig = all.portalConfig;
   var matches = [];
-  if (!rawQ) return { portalConfig: portalConfig, matches: matches };
+  if (!rawQ) return { portalConfig: portalConfig, matches: matches, dataRevision: all.dataRevision };
 
   var groups = all.groups || [];
   var portalCustomers = all.portalLookupCustomers || [];
@@ -522,7 +450,12 @@ function gb_customerLookup_(pl) {
       lastAuthMsg = auth.message;
     }
   }
-  if (!authOkAny) return { portalConfig: portalConfig, matches: matches, lookupError: lastAuthMsg };
+  if (!authOkAny) {
+    var lookupState = gb_authThrottleFail_('lookup', rawQ, 8);
+    if (Number(lookupState.until || 0) > Date.now()) lastAuthMsg = '嘗試次數過多，請約 15 分鐘後再試';
+    return { portalConfig: portalConfig, matches: matches, lookupError: lastAuthMsg, dataRevision: all.dataRevision };
+  }
+  gb_authThrottleClear_('lookup', rawQ);
 
   for (gi = 0; gi < groups.length; gi++) {
     g = groups[gi];
@@ -550,62 +483,13 @@ function gb_customerLookup_(pl) {
       });
     }
   }
-  return { portalConfig: portalConfig, matches: matches };
+  return { portalConfig: portalConfig, matches: matches, dataRevision: all.dataRevision };
 }
 
-function gb_emptyGroupRow_(g, exportDate) {
-  return [
-    '', '', '', '', '', '', '', '', '', '', '', '',
-    g.officialShipDate, g.name, g.id, g.status || '已登記',
-    g.closingDate, g.saleEndDate, g.purchaseDate || '', g.jpyAmount,
-    g.orderId, g.logisticsId, g.purchaseLink || '', '', '', exportDate
-  ];
-}
-
-function gb_orderStubRow_(g, o, exportDate) {
-  return [
-    o.customerName, '', '', '', '', '', o.totalTwd, o.deposit, o.domesticShip, o.intlShip,
-    o.balance, o.paymentStatus, g.officialShipDate, g.name, g.id, g.status || '已登記',
-    g.closingDate, g.saleEndDate, g.purchaseDate || '', g.jpyAmount,
-    g.orderId, g.logisticsId, g.purchaseLink || '', o.id, o.paymentInfo || '', exportDate
-  ];
-}
-
-function gb_buildFlatRows_(groups) {
-  var rows = [];
-  var exportDate = new Date().toISOString().slice(0, 10);
-  for (var gi = 0; gi < groups.length; gi++) {
-    var g = groups[gi];
-    gb_setGroupCreditCard_(g.id, g.creditCard || '');
-    gb_setGroupPortalFields_(g);
-    gb_setGroupCostFields_(g);
-    var orders = g.orders || [];
-    if (!orders.length) {
-      rows.push(gb_emptyGroupRow_(g, exportDate));
-      continue;
-    }
-    for (var oi = 0; oi < orders.length; oi++) {
-      var o = orders[oi];
-      var items = o.items || [];
-      if (!items.length) {
-        rows.push(gb_orderStubRow_(g, o, exportDate));
-        continue;
-      }
-      for (var ii = 0; ii < items.length; ii++) {
-        var it = items[ii];
-        var qty = Number(it.qty) || 0;
-        var jpy = Number(it.jpy) || 0;
-        rows.push([
-          o.customerName, it.name, qty, jpy, qty * jpy, Number(it.twd) || 0,
-          o.totalTwd, o.deposit, o.domesticShip, o.intlShip, o.balance, o.paymentStatus,
-          g.officialShipDate, g.name, g.id, g.status || '已登記',
-          g.closingDate, g.saleEndDate, g.purchaseDate || '', g.jpyAmount,
-          g.orderId, g.logisticsId, g.purchaseLink || '', o.id, o.paymentInfo || '', exportDate
-        ]);
-      }
-    }
-  }
-  return rows;
+function gb_publicRevision_() {
+  var sheet = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
+  var cache = gb_loadSettingsMap_(sheet);
+  return { dataRevision: String(cache.map.gb_dataRevision || '0') };
 }
 
 function gb_journalNoteWithFive_(j) {
@@ -622,16 +506,27 @@ function gb_writeJournalSheet_(bankJournal) {
   gb_initSheets_();
   var sheet = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_JOURNAL);
   var last = sheet.getLastRow();
-  if (last > 1) sheet.getRange(2, 1, last, 7).clearContent();
+  var oldCount = Math.max(0, last - 1);
   var list = bankJournal || [];
   var jRows = [];
   for (var i = 0; i < list.length; i++) {
     var j = list[i];
     jRows.push([j.id, j.date, j.bank, j.type, j.amount, j.category, gb_journalNoteWithFive_(j)]);
   }
-  if (jRows.length > 0) {
-    sheet.getRange(2, 1, jRows.length, 7).setValues(jRows);
+  if (jRows.length > 0) sheet.getRange(2, 1, jRows.length, 7).setValues(jRows);
+  if (oldCount > jRows.length) sheet.getRange(2 + jRows.length, 1, oldCount - jRows.length, 7).clearContent();
+}
+
+function gb_shipDateText_(value) {
+  if (value instanceof Date) {
+    return Utilities.formatDate(value, Session.getScriptTimeZone(), 'yyyy-MM-dd');
   }
+  return value == null ? '' : String(value);
+}
+
+function gb_ensureShipDateTextFormat_(sheet, startRow, rowCount) {
+  if (!sheet || !rowCount || rowCount < 1) return;
+  sheet.getRange(startRow, GB_COL.SHIP_DATE + 1, rowCount, 1).setNumberFormat('@');
 }
 
 function gb_upsertJournalRows_(existing, incoming) {
@@ -660,89 +555,101 @@ function gb_upsertJournalRows_(existing, incoming) {
 }
 
 function gb_saveBankJournal_(pl) {
-  var all = gb_fetchAllData_();
-  var incoming = (pl && pl.bankJournal) || [];
-  var mode = pl && pl.mode ? String(pl.mode) : 'replace';
-  var next = mode === 'upsert' ? gb_upsertJournalRows_(all.bankJournal || [], incoming) : incoming;
-  gb_writeJournalSheet_(next);
-  return { status: 'success', bankJournal: next };
+  return gb_withDocumentLock_(function () {
+    var all = gb_fetchAllData_();
+    gb_requireRevision_(pl, all.dataRevision);
+    var incoming = (pl && pl.bankJournal) || [];
+    var mode = pl && pl.mode ? String(pl.mode) : 'replace';
+    var next = mode === 'upsert' ? gb_upsertJournalRows_(all.bankJournal || [], incoming) : incoming;
+    gb_writeJournalSheet_(next);
+    var settingsSheet = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
+    var nextRev = String(Number(all.dataRevision || 0) + 1);
+    gb_upsertSetting_(settingsSheet, 'gb_dataRevision', nextRev);
+    gb_appendChangeLog_(nextRev, [], []);
+    return { status: 'success', bankJournal: gb_fetchAllData_().bankJournal, dataRevision: nextRev };
+  });
 }
 
-function gb_performSave_(payload) {
-  gb_initSheets_();
-  var settingsSheetForRev = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
-  var revCache = gb_loadSettingsMap_(settingsSheetForRev);
-  var currentRev = String(revCache.map.gb_dataRevision || '0');
-  if (payload && payload.dataRevision != null && String(payload.dataRevision) !== '' && String(payload.dataRevision) !== currentRev) {
-    throw new Error('資料已在另一個畫面更新，請重新整理後再儲存，避免蓋過剛改的內容。');
-  }
-  var ss = SpreadsheetApp.getActive();
-  var orderSheet = ss.getSheetByName(GB_SHEET_ORDERS);
-  var settingsSheet = ss.getSheetByName(GB_SHEET_SETTINGS);
-
-  var last = orderSheet.getLastRow();
-  if (last > 1) orderSheet.getRange(2, 1, last, GB_COLS).clearContent();
-
-  var rows = gb_buildFlatRows_(payload.groups || []);
-  if (rows.length > 0) {
-    orderSheet.getRange(2, 1, rows.length, GB_COLS).setValues(rows);
-  }
-
-  // 日記帳與團務分開寫入，避免 saveAppData 覆蓋銀行日記帳
-
-  if (payload.exchangeRate != null) {
-    gb_upsertSetting_(settingsSheet, 'exchangeRate', String(payload.exchangeRate));
-  }
-  if (payload.portalConfig) {
-    var pc = payload.portalConfig;
-    gb_upsertSetting_(settingsSheet, 'portalTitle', pc.title || '');
-    gb_upsertSetting_(settingsSheet, 'portalIntro', pc.intro || '');
-    gb_upsertSetting_(settingsSheet, 'portalWebsiteUrl', pc.websiteUrl || '');
-    gb_upsertSetting_(settingsSheet, 'portalGroupUrl', pc.groupUrl || '');
-    gb_upsertSetting_(settingsSheet, 'portalExtraNote', pc.extraNote || '');
-    if (pc.lookupDesc != null) gb_upsertSetting_(settingsSheet, 'portalLookupDesc', pc.lookupDesc || '');
-    if (pc.lineFriendUrl != null) gb_upsertSetting_(settingsSheet, 'portalLineFriendUrl', pc.lineFriendUrl || '');
-    if (pc.lineShoppingUrl != null) gb_upsertSetting_(settingsSheet, 'portalLineShoppingUrl', pc.lineShoppingUrl || '');
-    if (pc.instagramUrl != null) gb_upsertSetting_(settingsSheet, 'portalInstagramUrl', pc.instagramUrl || '');
-    if (pc.threadsUrl != null) gb_upsertSetting_(settingsSheet, 'portalThreadsUrl', pc.threadsUrl || '');
-    if (pc.preorderShopUrl != null) gb_upsertSetting_(settingsSheet, 'portalPreorderShopUrl', pc.preorderShopUrl || '');
-    if (pc.spotShopUrl != null) gb_upsertSetting_(settingsSheet, 'portalSpotShopUrl', pc.spotShopUrl || '');
-    if (pc.footer != null) gb_upsertSetting_(settingsSheet, 'portalFooter', pc.footer || '');
-    if (pc.avatarUrl != null) gb_upsertSetting_(settingsSheet, 'portalAvatarUrl', pc.avatarUrl || '');
-    if (pc.announcements != null) gb_upsertSetting_(settingsSheet, 'portalAnnouncementsJson', JSON.stringify(pc.announcements));
-    if (pc.faqItems != null) gb_upsertSetting_(settingsSheet, 'portalFaqJson', JSON.stringify(pc.faqItems));
-    if (pc.processSteps != null) gb_upsertSetting_(settingsSheet, 'portalProcessStepsJson', JSON.stringify(pc.processSteps));
-    if (pc.guideInfographics != null) {
-      gb_upsertSetting_(settingsSheet, 'portalGuideInfographicsJson', JSON.stringify(pc.guideInfographics));
+function gb_deleteBankJournalRows_(pl) {
+  return gb_withDocumentLock_(function () {
+    var all = gb_fetchAllData_();
+    gb_requireRevision_(pl, all.dataRevision);
+    var ids = (pl && pl.ids ? pl.ids : []).map(String);
+    var remove = {};
+    var i;
+    for (i = 0; i < ids.length; i++) remove[ids[i]] = true;
+    var removed = [];
+    var next = [];
+    var rows = all.bankJournal || [];
+    for (i = 0; i < rows.length; i++) {
+      if (remove[String(rows[i].id)]) removed.push(rows[i]);
+      else next.push(rows[i]);
     }
-    if (pc.homeOpenGroupIds != null) {
-      var ids = (pc.homeOpenGroupIds || []).map(function (x) { return String(x || ''); }).filter(Boolean).slice(0, 3);
-      gb_upsertSetting_(settingsSheet, 'portalHomeOpenGroupIdsJson', JSON.stringify(ids));
+    gb_writeJournalSheet_(next);
+    var settingsSheet = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
+    var nextRev = String(Number(all.dataRevision || 0) + 1);
+    gb_upsertSetting_(settingsSheet, 'gb_dataRevision', nextRev);
+    gb_appendChangeLog_(nextRev, [], []);
+    var opId = pl && pl.operationId ? String(pl.operationId) : 'journal_del_' + Date.now();
+    gb_opSet_(opId, { type: 'journal_delete', ids: ids, removed: removed, at: Date.now() });
+    return { ok: true, dataRevision: nextRev, bankJournal: gb_fetchAllData_().bankJournal, deleted: removed.length, operationId: opId };
+  });
+}
+
+function gb_restoreBankJournalRows_(pl) {
+  return gb_withDocumentLock_(function () {
+    var all = gb_fetchAllData_();
+    gb_requireRevision_(pl, all.dataRevision);
+    var restore = (pl && pl.rows) || [];
+    var deleteIds = (pl && pl.deleteIds ? pl.deleteIds : []).map(String);
+    var remove = {};
+    var i;
+    for (i = 0; i < deleteIds.length; i++) remove[deleteIds[i]] = true;
+    var current = all.bankJournal || [];
+    var next = [];
+    var kept = {};
+    for (i = 0; i < current.length; i++) {
+      var id = String(current[i].id || '');
+      if (remove[id]) continue;
+      next.push(current[i]);
+      kept[id] = true;
     }
-    if (pc.socialIconSlots != null) {
-      gb_upsertSetting_(settingsSheet, 'portalSocialIconSlotsJson', JSON.stringify(pc.socialIconSlots));
+    var restored = 0;
+    for (i = 0; i < restore.length; i++) {
+      var row = restore[i];
+      if (!row || !row.id) continue;
+      var rid = String(row.id);
+      if (kept[rid]) continue;
+      next.push(row);
+      kept[rid] = true;
+      restored++;
     }
-    if (pc.teachCards != null) {
-      gb_upsertSetting_(settingsSheet, 'portalTeachCardsJson', JSON.stringify(pc.teachCards));
-    }
+    gb_writeJournalSheet_(next);
+    var settingsSheet = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
+    var nextRev = String(Number(all.dataRevision || 0) + 1);
+    gb_upsertSetting_(settingsSheet, 'gb_dataRevision', nextRev);
+    gb_appendChangeLog_(nextRev, [], []);
+    var opId = pl && pl.operationId ? String(pl.operationId) : 'journal_restore_' + Date.now();
+    gb_opSet_(opId, { type: 'journal_restore', restored: restored, deleteIds: deleteIds, at: Date.now() });
+    return { ok: true, dataRevision: nextRev, bankJournal: gb_fetchAllData_().bankJournal, restored: restored, operationId: opId };
+  });
+}
+
+function gb_parseRevMap_(raw) {
+  try {
+    var parsed = JSON.parse(String(raw || '{}'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
   }
-  if (payload.paymentReports) {
-    gb_writePaymentReports_(settingsSheet, payload.paymentReports);
-  }
-  if (payload.portalLookupCustomers) {
-    gb_writePortalLookupCustomers_(settingsSheet, payload.portalLookupCustomers);
-  }
-  if (payload.customerBalanceMemos) {
-    gb_writeCustomerBalanceMemos_(settingsSheet, payload.customerBalanceMemos);
-  }
-  if (payload.consolidationShipments) {
-    gb_writeConsolidationShipments_(settingsSheet, payload.consolidationShipments);
-  }
-  var revNum = parseInt(currentRev, 10);
-  if (isNaN(revNum)) revNum = 0;
-  var nextRev = String(revNum + 1);
-  gb_upsertSetting_(settingsSheet, 'gb_dataRevision', nextRev);
-  return { status: 'success', dataRevision: nextRev };
+}
+
+function gb_orderRev_(settings, orderId) {
+  return String(gb_revMap_(settings, 'gb_orderRevMap')[orderId] || '0');
+}
+
+function gb_groupRev_(settings, groupId) {
+  return String(gb_revMap_(settings, 'gb_groupRevMap')[groupId] || '0');
 }
 
 function gb_upsertSetting_(sheet, key, value) {
@@ -760,66 +667,6 @@ function gb_upsertSetting_(sheet, key, value) {
   }
   sh.appendRow([key, value]);
   cache.rowOf[key] = sh.getLastRow();
-}
-
-function gb_readPaymentReports_(settings) {
-  try {
-    var raw = settings.paymentReportsJson;
-    if (!raw) return [];
-    var parsed = JSON.parse(String(raw));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-function gb_writePaymentReports_(sheet, reports) {
-  gb_upsertSetting_(sheet, 'paymentReportsJson', JSON.stringify(reports || []));
-}
-
-function gb_readPortalLookupCustomers_(settings) {
-  try {
-    var raw = settings.portalLookupCustomersJson;
-    if (!raw) return [];
-    var parsed = JSON.parse(String(raw));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-function gb_writePortalLookupCustomers_(sheet, list) {
-  gb_upsertSetting_(sheet, 'portalLookupCustomersJson', JSON.stringify(list || []));
-}
-
-function gb_readCustomerBalanceMemos_(settings) {
-  try {
-    var raw = settings.customerBalanceMemosJson;
-    if (!raw) return [];
-    var parsed = JSON.parse(String(raw));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-function gb_writeCustomerBalanceMemos_(sheet, list) {
-  gb_upsertSetting_(sheet, 'customerBalanceMemosJson', JSON.stringify(list || []));
-}
-
-function gb_readConsolidationShipments_(settings) {
-  try {
-    var raw = settings.consolidationShipmentsJson;
-    if (!raw) return [];
-    var parsed = JSON.parse(String(raw));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-function gb_writeConsolidationShipments_(sheet, list) {
-  gb_upsertSetting_(sheet, 'consolidationShipmentsJson', JSON.stringify(list || []));
 }
 
 var GB_BANK_VIEWER_LOG_LIMIT = 400;
@@ -1008,13 +855,17 @@ function gb_verifyBankViewerAccess_(pl) {
   } else if (!customerName) {
     nextCfg = gb_appendBankViewerLog_(cfg, { customerName: '', ok: false, reason: 'empty_name' });
     result = { ok: false, message: '請填寫你在群裡的名字。' };
+  } else if (gb_authThrottleLocked_('bank', customerName)) {
+    return { ok: false, message: '嘗試次數過多，請約 15 分鐘後再試。' };
   } else if (!String(want).trim()) {
     nextCfg = gb_appendBankViewerLog_(cfg, { customerName: customerName, ok: false, reason: 'empty_password' });
     result = { ok: false, message: '團主尚未設定查詢密碼，請私訊索取。' };
   } else if (!heinaSafeEqual_(accessPassword, want)) {
+    gb_authThrottleFail_('bank', customerName, 5);
     nextCfg = gb_appendBankViewerLog_(cfg, { customerName: customerName, ok: false, reason: 'bad_password' });
     result = { ok: false, message: '查詢密碼錯誤。請向團主索取最新密碼後再試。' };
   } else {
+    gb_authThrottleClear_('bank', customerName);
     nextCfg = gb_appendBankViewerLog_(cfg, { customerName: customerName, ok: true, reason: 'ok' });
     result = {
       ok: true,
@@ -1072,6 +923,23 @@ function gb_aoaBody_(rows) {
 }
 
 function gb_importDataPack_(pl) {
+  return gb_withDocumentLock_(function () {
+    var before = parseInt(gb_currentRevision_(), 10) || 0;
+    var result = gb_importDataPackLocked_(pl);
+    if (!result || result.ok === false) return result;
+    // 匯入的設定可能帶著舊的版本號。版本只能往前，其他開著的畫面才知道要整份重讀。
+    GB_SETTINGS_CACHE_ = null;
+    var settingsSheet = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
+    var imported = parseInt(String(gb_loadSettingsMap_(settingsSheet).map.gb_dataRevision || '0'), 10) || 0;
+    var next = String(Math.max(before, imported) + 1);
+    gb_upsertSetting_(settingsSheet, 'gb_dataRevision', next);
+    gb_appendChangeLog_(next, [], [], { full: true });
+    result.dataRevision = next;
+    return result;
+  });
+}
+
+function gb_importDataPackLocked_(pl) {
   gb_initSheets_();
   var pack = pl && pl.pack ? pl.pack : null;
   if (!pack) return { ok: false, message: '資料包格式無效' };
@@ -1089,41 +957,24 @@ function gb_importDataPack_(pl) {
   if (want['訂單明細'] && pack.orderRows && pack.orderRows.length) {
     var orderBody = gb_aoaBody_(pack.orderRows);
     counts.orderRows = orderBody.length;
-    if (mode === 'replace') {
-      var olast = orderSheet.getLastRow();
-      if (olast > 1) orderSheet.getRange(2, 1, olast, GB_COLS).clearContent();
-      if (orderBody.length) {
-        var ovals = orderBody.map(function (r) {
-          var row = [];
-          for (var c = 0; c < GB_COLS; c++) row.push(r[c] != null ? r[c] : '');
-          return row;
-        });
-        orderSheet.getRange(2, 1, ovals.length, GB_COLS).setValues(ovals);
+    var packRows = orderBody.map(function (r) {
+      var row = [];
+      for (var c = 0; c < GB_COLS; c++) row.push(r[c] != null ? r[c] : '');
+      return row;
+    });
+    var currentRows = gb_readOrderRows_(orderSheet);
+    var nextRows = packRows;
+    if (mode !== 'replace') {
+      // 合併：資料包裡有的客訂整筆換掉（每個商品列都保留），其餘的列不動。
+      var packKeys = {};
+      for (var pk = 0; pk < packRows.length; pk++) {
+        packKeys[gb_rowOrderId_(packRows[pk]) + '|' + gb_rowGroupId_(packRows[pk])] = true;
       }
-    } else {
-      var all = gb_fetchAllData_();
-      var flat = gb_buildFlatRows_(all.groups || []);
-      var byOrder = {};
-      for (var fi = 0; fi < flat.length; fi++) {
-        byOrder[String(flat[fi][GB_COL.ORDER_ID] || '') + '|' + String(flat[fi][GB_COL.GROUP_ID] || '')] = flat[fi];
-      }
-      for (var oi = 0; oi < orderBody.length; oi++) {
-        var rr = orderBody[oi];
-        var key = String(rr[GB_COL.ORDER_ID] || '') + '|' + String(rr[GB_COL.GROUP_ID] || '');
-        var row = [];
-        for (var cc = 0; cc < GB_COLS; cc++) row.push(rr[cc] != null ? rr[cc] : '');
-        byOrder[key] = row;
-      }
-      var merged = [];
-      for (var k in byOrder) {
-        if (Object.prototype.hasOwnProperty.call(byOrder, k)) merged.push(byOrder[k]);
-      }
-      var olast2 = orderSheet.getLastRow();
-      if (olast2 > 1) orderSheet.getRange(2, 1, olast2, GB_COLS).clearContent();
-      if (merged.length) {
-        orderSheet.getRange(2, 1, merged.length, GB_COLS).setValues(merged);
-      }
+      nextRows = currentRows.filter(function (row) {
+        return !packKeys[gb_rowOrderId_(row) + '|' + gb_rowGroupId_(row)];
+      }).concat(packRows);
     }
+    gb_flushOrderRows_(orderSheet, currentRows, nextRows);
   }
 
   if (want['銀行日記帳'] && pack.journalRows && pack.journalRows.length) {
@@ -1191,6 +1042,41 @@ function gb_findPortalLookupCustomer_(name, list) {
   return null;
 }
 
+function gb_authThrottleKey_(scope, name) {
+  var raw = String(scope || '') + '|' + String(name || '').trim().toLowerCase();
+  var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, raw);
+  var hex = '';
+  for (var i = 0; i < digest.length; i++) hex += ('0' + (digest[i] & 255).toString(16)).slice(-2);
+  return 'heina_auth_' + hex.slice(0, 40);
+}
+
+function gb_authThrottleState_(scope, name) {
+  try {
+    var raw = CacheService.getScriptCache().get(gb_authThrottleKey_(scope, name));
+    var state = raw ? JSON.parse(raw) : null;
+    if (state && typeof state === 'object') return state;
+  } catch (e) {}
+  return { fails: 0, until: 0 };
+}
+
+function gb_authThrottleLocked_(scope, name) {
+  var state = gb_authThrottleState_(scope, name);
+  return Number(state.until || 0) > Date.now();
+}
+
+function gb_authThrottleFail_(scope, name, limit) {
+  var state = gb_authThrottleState_(scope, name);
+  if (Number(state.until || 0) > Date.now()) return state;
+  state.fails = Number(state.fails || 0) + 1;
+  if (state.fails >= (Number(limit) || 8)) state.until = Date.now() + 15 * 60 * 1000;
+  CacheService.getScriptCache().put(gb_authThrottleKey_(scope, name), JSON.stringify(state), 900);
+  return state;
+}
+
+function gb_authThrottleClear_(scope, name) {
+  CacheService.getScriptCache().remove(gb_authThrottleKey_(scope, name));
+}
+
 function gb_verifyLookupPin_(name, pin, list) {
   var normalized = String(pin || '').replace(/\D/g, '').slice(0, 4);
   if (!/^\d{4}$/.test(normalized)) return { ok: false, message: '請輸入 4 位數查單密碼' };
@@ -1215,9 +1101,16 @@ function gb_customerBalanceMemos_(pl) {
   var name = pl && pl.customerName ? String(pl.customerName).trim() : '';
   var pin = pl && pl.lookupPin != null ? String(pl.lookupPin) : '';
   if (!name) return { ok: false, message: '請輸入查詢名稱', memos: [] };
+  if (gb_authThrottleLocked_('memos', name)) {
+    return { ok: false, message: '嘗試次數過多，請約 15 分鐘後再試', memos: [] };
+  }
   var all = gb_fetchAllData_();
   var auth = gb_verifyLookupPin_(name, pin, all.portalLookupCustomers || []);
-  if (!auth.ok) return { ok: false, message: auth.message || '查單密碼錯誤', memos: [] };
+  if (!auth.ok) {
+    gb_authThrottleFail_('memos', name, 8);
+    return { ok: false, message: auth.message || '查單密碼錯誤', memos: [] };
+  }
+  gb_authThrottleClear_('memos', name);
   var want = name.replace(/\s+/g, '').toLowerCase();
   var memos = [];
   var list = all.customerBalanceMemos || [];
@@ -1260,6 +1153,9 @@ function gb_changeLookupPin_(pl) {
   var newPin = pl && pl.newPin != null ? String(pl.newPin) : '';
   var confirmPin = pl && pl.confirmPin != null ? String(pl.confirmPin) : '';
   if (!name) return { ok: false, message: '請輸入查詢名稱' };
+  if (gb_authThrottleLocked_('change_pin', name)) {
+    return { ok: false, message: '嘗試次數過多，請約 15 分鐘後再試' };
+  }
   var cur = currentPin.replace(/\D/g, '').slice(0, 4);
   var next = newPin.replace(/\D/g, '').slice(0, 4);
   var confirm = confirmPin.replace(/\D/g, '').slice(0, 4);
@@ -1268,7 +1164,11 @@ function gb_changeLookupPin_(pl) {
   if (next !== confirm) return { ok: false, message: '兩次新密碼不一致' };
   if (next === cur) return { ok: false, message: '新密碼不可與目前密碼相同' };
   var auth = gb_verifyLookupPin_(name, cur, all.portalLookupCustomers || []);
-  if (!auth.ok) return { ok: false, message: auth.message || '目前密碼錯誤' };
+  if (!auth.ok) {
+    gb_authThrottleFail_('change_pin', name, 8);
+    return { ok: false, message: auth.message || '目前密碼錯誤' };
+  }
+  gb_authThrottleClear_('change_pin', name);
   var nextList = gb_upsertPortalLookupPin_(all.portalLookupCustomers || [], name, next);
   var ss = SpreadsheetApp.getActive();
   var settingsSheet = ss.getSheetByName(GB_SHEET_SETTINGS);
@@ -1341,20 +1241,54 @@ function gb_buildPaymentReportLines_(groups, orderIds) {
 }
 
 function gb_submitPaymentReport_(pl) {
+  return gb_withDocumentLock_(function () {
+    return gb_submitPaymentReportLocked_(pl);
+  });
+}
+
+function gb_submitPaymentReportLocked_(pl) {
   var customerName = pl && pl.customerName ? String(pl.customerName).trim() : '';
   var remittanceDate = pl && pl.remittanceDate ? String(pl.remittanceDate).trim() : '';
   var lastFive = pl && pl.lastFive ? String(pl.lastFive).trim() : '';
   var totalAmount = Math.round(Number(pl && pl.totalAmount) || 0);
   var orderIds = pl && pl.orderIds ? pl.orderIds : [];
+  var clientRequestId = pl && pl.clientRequestId ? String(pl.clientRequestId).trim() : '';
+  var lookupPin = pl && pl.lookupPin != null ? String(pl.lookupPin) : '';
   if (!customerName) return { ok: false, message: '請先查詢訂單' };
   if (!remittanceDate) return { ok: false, message: '請填寫匯款日期' };
   if (!/^\d{5}$/.test(lastFive)) return { ok: false, message: '後五碼需為 5 位數字' };
   if (totalAmount <= 0) return { ok: false, message: '請填寫匯款總金額' };
   if (!orderIds.length) return { ok: false, message: '請至少勾選一筆待付訂單' };
+  if (gb_authThrottleLocked_('submit_report', customerName)) {
+    return { ok: false, message: '查單驗證嘗試次數過多，請約 15 分鐘後再試' };
+  }
 
   var all = gb_fetchAllData_();
+  var lookupAuth = gb_verifyLookupPin_(customerName, lookupPin, all.portalLookupCustomers || []);
+  if (!lookupAuth.ok) {
+    gb_authThrottleFail_('submit_report', customerName, 8);
+    return { ok: false, message: lookupAuth.message || '查單密碼錯誤，請重新查單後再送出' };
+  }
+  gb_authThrottleClear_('submit_report', customerName);
   var groups = all.groups || [];
   var reports = all.paymentReports || [];
+  var wantedKey = orderIds.map(String).sort().join('|');
+  for (var du = 0; du < reports.length; du++) {
+    var existing = reports[du];
+    if (clientRequestId && String(existing.clientRequestId || '') === clientRequestId) {
+      return { ok: true, duplicate: true, reportId: existing.id, message: '此付款回報已送出，無需重複送出' };
+    }
+    if (
+      !clientRequestId &&
+      String(existing.customerName || '').trim() === customerName &&
+      String(existing.remittanceDate || '') === remittanceDate &&
+      String(existing.lastFive || '') === lastFive &&
+      Number(existing.totalAmount || 0) === totalAmount &&
+      (existing.orderIds || []).map(String).sort().join('|') === wantedKey
+    ) {
+      return { ok: true, duplicate: true, reportId: existing.id, message: '相同付款回報已存在，無需重複送出' };
+    }
+  }
   var lines = gb_buildPaymentReportLines_(groups, orderIds);
   if (lines.length !== orderIds.length) {
     return { ok: false, message: '部分訂單不存在或已變更，請重新查詢' };
@@ -1402,6 +1336,7 @@ function gb_submitPaymentReport_(pl) {
     status: 'pending',
     submittedAt: Date.now()
   };
+  if (clientRequestId) report.clientRequestId = clientRequestId;
   var rawMemos = pl && pl.balanceMemos ? pl.balanceMemos : [];
   if (rawMemos && rawMemos.length) {
     var balanceMemos = [];
@@ -1416,10 +1351,15 @@ function gb_submitPaymentReport_(pl) {
   }
   reports.unshift(report);
   var ss = SpreadsheetApp.getActive();
-  gb_writePaymentReports_(ss.getSheetByName(GB_SHEET_SETTINGS), reports);
+  var settingsSheet = ss.getSheetByName(GB_SHEET_SETTINGS);
+  gb_writePaymentReports_(settingsSheet, reports);
+  var nextRev = String(Number(all.dataRevision || 0) + 1);
+  gb_upsertSetting_(settingsSheet, 'gb_dataRevision', nextRev);
+  gb_appendChangeLog_(nextRev, orderIds, []);
   return {
     ok: true,
     reportId: report.id,
+    dataRevision: nextRev,
     message: '付款回報已送出\n將於 2-5 天內完成對帳並更新付款狀態。若超過期限仍未更新，請私訊官方。',
   };
 }
@@ -1437,19 +1377,91 @@ function gb_lineExpectedDeposit_(line, liveOrder) {
   return Math.max(0, Math.round(Number(exp) || 0));
 }
 
+function gb_claimOperation_(opId) {
+  if (!opId) return { proceed: true };
+  var outcome = gb_withDocumentLock_(function () {
+    var prev = gb_opGet_(opId);
+    if (prev && prev.status === 'done' && prev.result) return { proceed: false, result: prev.result };
+    if (prev && prev.status === 'pending_journal') return { proceed: true };
+    if (prev && prev.status === 'claimed' && prev.at && (new Date().getTime() - Number(prev.at)) < 20000) {
+      return { proceed: false, busy: true };
+    }
+    gb_opSet_(opId, { status: 'claimed', at: new Date().getTime() });
+    return { proceed: true };
+  });
+  if (outcome && outcome.busy) {
+    var i;
+    for (i = 0; i < 16; i++) {
+      Utilities.sleep(500);
+      var later = gb_opGet_(opId);
+      if (later && later.status === 'done' && later.result) return { proceed: false, result: later.result };
+    }
+    return { proceed: false, result: { ok: false, message: '同一筆操作正在處理，請稍後再試', operationId: opId } };
+  }
+  return outcome;
+}
+
+function gb_confirmStoredResult_(confirmOpId) {
+  if (!confirmOpId) return null;
+  var prev = gb_opGet_(confirmOpId);
+  if (prev && prev.status === 'done' && prev.result) return prev.result;
+  if (prev && prev.status === 'pending_journal' && prev.journalRow) {
+    var pendingList = gb_fetchAllData_().bankJournal || [];
+    gb_writeJournalSheet_(gb_upsertJournalRows_(pendingList, [prev.journalRow]));
+    var resumed = { ok: true, message: '已確認付款', operationId: confirmOpId };
+    gb_opSet_(confirmOpId, { status: 'done', kind: 'confirm', journalRow: prev.journalRow, result: resumed });
+    return resumed;
+  }
+  return null;
+}
+
+function gb_confirmHealExisting_(reportId, confirmOpId) {
+  if (!confirmOpId) return null;
+  var all = gb_fetchAllData_();
+  var reports = all.paymentReports || [];
+  var report = null;
+  var i;
+  for (i = 0; i < reports.length; i++) if (reports[i].id === reportId) report = reports[i];
+  if (!report || report.status !== 'confirmed') return null;
+  var journalId = 'j_pr_' + confirmOpId;
+  var existing = all.bankJournal || [];
+  var found = null;
+  for (i = 0; i < existing.length; i++) {
+    if (String(existing[i].id) === journalId) found = existing[i];
+  }
+  if (!found) return null;
+  var healed = { ok: true, message: '已確認付款', operationId: confirmOpId };
+  gb_opSet_(confirmOpId, { status: 'done', kind: 'confirm', journalRow: found, result: healed });
+  return healed;
+}
+
 function gb_confirmPaymentReport_(pl) {
   var reportId = pl && pl.reportId ? String(pl.reportId) : '';
   var bank = pl && pl.remittanceBank ? String(pl.remittanceBank) : '待分類';
   var lineDeposits = pl && pl.lineDeposits ? pl.lineDeposits : null;
   var selectedOrderIds = pl && pl.selectedOrderIds ? pl.selectedOrderIds : null;
   if (!reportId) return { ok: false, message: '缺少回報 ID' };
-  var all = gb_fetchAllData_();
+  var confirmOpId = pl && pl.operationId ? String(pl.operationId) : '';
+  return gb_withDocumentLock_(function () {
+    var prevConfirm = confirmOpId ? gb_opGet_(confirmOpId) : null;
+    if (prevConfirm && prevConfirm.status === 'done' && prevConfirm.result) return prevConfirm.result;
+    if (prevConfirm && prevConfirm.status === 'pending_journal' && prevConfirm.journalRow) {
+      gb_writeJournalSheet_(gb_upsertJournalRows_(gb_fetchAllData_().bankJournal || [], [prevConfirm.journalRow]));
+      var resumedConfirm = { ok: true, message: '已確認付款', operationId: confirmOpId };
+      gb_opSet_(confirmOpId, { status: 'done', kind: 'confirm', journalRow: prevConfirm.journalRow, result: resumedConfirm });
+      return resumedConfirm;
+    }
+    var all = gb_fetchAllData_();
   var reports = all.paymentReports || [];
   var idx = -1;
   for (var i = 0; i < reports.length; i++) {
     if (reports[i].id === reportId && reports[i].status === 'pending') idx = i;
   }
-  if (idx < 0) return { ok: false, message: '找不到待確認的付款回報' };
+  if (idx < 0) {
+    var healedConfirm = gb_confirmHealExisting_(reportId, confirmOpId);
+    if (healedConfirm) return healedConfirm;
+    return { ok: false, message: '找不到待確認的付款回報' };
+  }
   var report = reports[idx];
   var selected = {};
   if (selectedOrderIds && selectedOrderIds.length) {
@@ -1499,7 +1511,7 @@ function gb_confirmPaymentReport_(pl) {
     });
   }
   var journalRow = {
-    id: report.journalEntryId || ('j_pr_' + Date.now()),
+    id: confirmOpId ? ('j_pr_' + confirmOpId) : ('j_pr_' + Date.now()),
     date: report.remittanceDate,
     bank: bank || '待分類',
     type: '收入',
@@ -1524,7 +1536,9 @@ function gb_confirmPaymentReport_(pl) {
     confirmedAt: Date.now(),
     confirmedBank: bank || '待分類',
     journalEntryId: journalRow.id,
-    source: report.source || 'customer'
+    source: report.source || 'customer',
+    clientRequestId: report.clientRequestId || '',
+    balanceMemos: report.balanceMemos || []
   };
   var unselectedLines = [];
   for (var uli = 0; uli < (report.lines || []).length; uli++) {
@@ -1567,14 +1581,19 @@ function gb_confirmPaymentReport_(pl) {
   for (var ri = 0; ri < reports.length; ri++) {
     if (ri !== idx) nextReports.push(reports[ri]);
   }
-  gb_performSave_({
-    groups: groups,
-    exchangeRate: all.exchangeRate,
-    portalConfig: all.portalConfig,
-    paymentReports: nextReports
+  var savedConfirm = gb_commitPaymentLocked_(groups, confirmedOrderIds, nextReports, confirmOpId || ('confirm_' + reportId));
+  if (confirmOpId) {
+    gb_opSet_(confirmOpId, { status: 'pending_journal', kind: 'confirm', journalRow: journalRow, reportId: reportId });
+  }
+  if (gb_testFailStep_() === 'journal') {
+    PropertiesService.getScriptProperties().deleteProperty('HEINA_FAIL_STEP');
+    throw new Error('日記帳寫入失敗');
+  }
+  gb_writeJournalSheet_(gb_upsertJournalRows_(gb_fetchAllData_().bankJournal || [], [journalRow]));
+  var confirmResult = { ok: true, message: '已確認付款', operationId: confirmOpId, dataRevision: savedConfirm.dataRevision, writes: savedConfirm.writes };
+  if (confirmOpId) gb_opSet_(confirmOpId, { status: 'done', kind: 'confirm', journalRow: journalRow, result: confirmResult });
+  return confirmResult;
   });
-  gb_writeJournalSheet_(gb_upsertJournalRows_(all.bankJournal || [], [journalRow]));
-  return { ok: true, message: '已確認付款' };
 }
 
 function gb_updatePaymentReportLineFlags_(pl) {
@@ -1582,22 +1601,24 @@ function gb_updatePaymentReportLineFlags_(pl) {
   var orderId = pl && pl.orderId ? String(pl.orderId) : '';
   var needsSupplement = !!(pl && pl.needsSupplement);
   if (!reportId || !orderId) return { ok: false, message: '缺少參數' };
-  var all = gb_fetchAllData_();
-  var reports = all.paymentReports || [];
-  var found = false;
-  for (var i = 0; i < reports.length; i++) {
-    if (reports[i].id !== reportId) continue;
-    found = true;
-    var lines = reports[i].lines || [];
-    for (var li = 0; li < lines.length; li++) {
-      if (lines[li].orderId === orderId) lines[li].needsSupplement = needsSupplement;
+  return gb_withDocumentLock_(function () {
+    var all = gb_fetchAllData_();
+    var reports = all.paymentReports || [];
+    var found = false;
+    for (var i = 0; i < reports.length; i++) {
+      if (reports[i].id !== reportId) continue;
+      found = true;
+      var lines = reports[i].lines || [];
+      for (var li = 0; li < lines.length; li++) {
+        if (lines[li].orderId === orderId) lines[li].needsSupplement = needsSupplement;
+      }
+      reports[i].lines = lines;
     }
-    reports[i].lines = lines;
-  }
-  if (!found) return { ok: false, message: '找不到付款回報' };
-  var ss = SpreadsheetApp.getActive();
-  gb_writePaymentReports_(ss.getSheetByName(GB_SHEET_SETTINGS), reports);
-  return { ok: true, message: '已更新' };
+    if (!found) return { ok: false, message: '找不到付款回報' };
+    var ss = SpreadsheetApp.getActive();
+    gb_writePaymentReports_(ss.getSheetByName(GB_SHEET_SETTINGS), reports);
+    return { ok: true, message: '已更新' };
+  });
 }
 
 function gb_supplementPaymentReport_(pl) {
@@ -1610,7 +1631,12 @@ function gb_supplementPaymentReport_(pl) {
   if (!reportId || !orderId) return { ok: false, message: '缺少參數' };
   if (addAmount <= 0) return { ok: false, message: '補款金額需大於 0' };
   if (!remittanceDate) remittanceDate = new Date().toISOString().slice(0, 10);
+  var opId = pl && pl.operationId ? String(pl.operationId) : '';
+  if (!opId) return { ok: false, message: '缺少操作編號' };
 
+  return gb_withDocumentLock_(function () {
+  var prevOp = gb_opGet_(opId);
+  if (prevOp && prevOp.status === 'done' && prevOp.result) return prevOp.result;
   var all = gb_fetchAllData_();
   var reports = all.paymentReports || [];
   var reportIdx = -1;
@@ -1624,7 +1650,8 @@ function gb_supplementPaymentReport_(pl) {
     if (report.lines[li].orderId === orderId) line = report.lines[li];
   }
   if (!line) return { ok: false, message: '找不到訂單' };
-  if (!line.needsSupplement) return { ok: false, message: '此筆未標記需補款' };
+  var resumeJournal = prevOp && (prevOp.status === 'pending_journal' || prevOp.status === 'applying');
+  if (!resumeJournal && !line.needsSupplement) return { ok: false, message: '此筆未標記需補款' };
 
   var supplementInfo = gb_formatRemittancePaymentInfo_(
     remittanceDate,
@@ -1632,20 +1659,26 @@ function gb_supplementPaymentReport_(pl) {
     note || ('補款' + addAmount)
   );
   var groups = all.groups || [];
+  var targetDeposit = prevOp && prevOp.targetDeposit != null
+    ? Number(prevOp.targetDeposit)
+    : null;
   for (var gi = 0; gi < groups.length; gi++) {
     var orders = groups[gi].orders || [];
     for (var oi = 0; oi < orders.length; oi++) {
       if (orders[oi].id !== orderId) continue;
-      var newDeposit = (Number(orders[oi].deposit) || 0) + addAmount;
+      if (targetDeposit == null) targetDeposit = (Number(orders[oi].deposit) || 0) + addAmount;
+      var newDeposit = targetDeposit;
       var payInfo = orders[oi].paymentInfo || '';
       orders[oi].paymentStatus = '已付訂金';
       orders[oi].deposit = newDeposit;
       orders[oi].balance = gb_calcOrderBalance_(orders[oi].totalTwd, newDeposit, orders[oi].domesticShip, orders[oi].intlShip);
-      orders[oi].paymentInfo = payInfo ? payInfo + ' · ' + supplementInfo : supplementInfo;
+      if (payInfo.indexOf(supplementInfo) < 0) {
+        orders[oi].paymentInfo = payInfo ? payInfo + ' · ' + supplementInfo : supplementInfo;
+      }
     }
   }
   var journalRow = {
-    id: 'j_sup_' + Date.now(),
+    id: 'j_sup_' + opId,
     date: remittanceDate,
     bank: remittanceBank || '待分類',
     type: '收入',
@@ -1653,7 +1686,9 @@ function gb_supplementPaymentReport_(pl) {
     category: '團購訂金',
     note: report.customerName + ' 補款 ' + line.groupName + ' · ' + (note || '補款')
   };
-  var newLineDep = line.deposit + addAmount;
+  var newLineDep = resumeJournal && prevOp && prevOp.targetDeposit != null
+    ? Number(prevOp.targetDeposit)
+    : line.deposit + addAmount;
   var lineExp = gb_lineExpectedDeposit_(line);
   var updatedLine = {
     orderId: line.orderId,
@@ -1663,7 +1698,7 @@ function gb_supplementPaymentReport_(pl) {
     expectedDeposit: line.expectedDeposit != null ? line.expectedDeposit : line.deposit,
     deposit: newLineDep,
     needsSupplement: newLineDep < lineExp,
-    supplementTotal: (line.supplementTotal || 0) + addAmount
+    supplementTotal: resumeJournal ? (line.supplementTotal || 0) : (line.supplementTotal || 0) + addAmount
   };
   var nextLines = [];
   for (var nl = 0; nl < (report.lines || []).length; nl++) {
@@ -1674,7 +1709,7 @@ function gb_supplementPaymentReport_(pl) {
     customerName: report.customerName,
     remittanceDate: report.remittanceDate,
     lastFive: report.lastFive,
-    totalAmount: report.totalAmount + addAmount,
+    totalAmount: resumeJournal ? report.totalAmount : report.totalAmount + addAmount,
     reportedTotalAmount: report.reportedTotalAmount != null ? report.reportedTotalAmount : report.totalAmount,
     orderIds: report.orderIds,
     lines: nextLines,
@@ -1685,14 +1720,35 @@ function gb_supplementPaymentReport_(pl) {
     journalEntryId: report.journalEntryId,
     source: report.source || 'customer'
   };
-  gb_performSave_({
-    groups: groups,
-    exchangeRate: all.exchangeRate,
-    portalConfig: all.portalConfig,
-    paymentReports: reports
+  gb_opSet_(opId, {
+    status: 'applying',
+    targetDeposit: targetDeposit,
+    addAmount: addAmount,
+    orderId: orderId
   });
-  gb_writeJournalSheet_(gb_upsertJournalRows_(all.bankJournal || [], [journalRow]));
-  return { ok: true, message: '補款已入帳' };
+  var savedSupplement = gb_commitPaymentLocked_(groups, [orderId], reports, opId);
+  gb_opSet_(opId, {
+    status: 'pending_journal',
+    targetDeposit: targetDeposit,
+    addAmount: addAmount,
+    orderId: orderId
+  });
+  if (gb_testFailStep_() === 'journal') {
+    PropertiesService.getScriptProperties().deleteProperty('HEINA_FAIL_STEP');
+    throw new Error('日記帳寫入失敗');
+  }
+  var journalList = gb_fetchAllData_().bankJournal || [];
+  gb_writeJournalSheet_(gb_upsertJournalRows_(journalList, [journalRow]));
+  var supplementResult = { ok: true, message: '補款已入帳', operationId: opId, dataRevision: savedSupplement.dataRevision, writes: savedSupplement.writes };
+  gb_opSet_(opId, {
+    status: 'done',
+    targetDeposit: targetDeposit,
+    addAmount: addAmount,
+    orderId: orderId,
+    result: supplementResult
+  });
+  return supplementResult;
+  });
 }
 
 function gb_findPaymentReportJournal_(bankJournal, report) {
@@ -1769,52 +1825,59 @@ function gb_applyRevertPaymentReport_(groups, bankJournal, report) {
 function gb_revertPaymentReport_(pl) {
   var reportId = pl && pl.reportId ? String(pl.reportId) : '';
   if (!reportId) return { ok: false, message: '缺少回報 ID' };
-  var all = gb_fetchAllData_();
-  var reports = all.paymentReports || [];
-  var idx = -1;
-  for (var i = 0; i < reports.length; i++) {
-    if (reports[i].id === reportId && reports[i].status === 'confirmed') idx = i;
-  }
-  if (idx < 0) return { ok: false, message: '找不到已確認的付款回報' };
-  var applied = gb_applyRevertPaymentReport_(all.groups || [], all.bankJournal || [], reports[idx]);
-  reports[idx] = applied.report;
-  gb_performSave_({
-    groups: applied.groups,
-    bankJournal: applied.bankJournal,
-    exchangeRate: all.exchangeRate,
-    portalConfig: all.portalConfig,
-    paymentReports: reports
+  var revertOp = pl && pl.operationId ? String(pl.operationId) : ('revert_' + reportId);
+  return gb_withDocumentLock_(function () {
+    var prevRevert = gb_opGet_(revertOp);
+    if (prevRevert && prevRevert.status === 'done' && prevRevert.result) return prevRevert.result;
+    var all = gb_fetchAllData_();
+    var reports = all.paymentReports || [];
+    var idx = -1;
+    for (var i = 0; i < reports.length; i++) {
+      if (reports[i].id === reportId && reports[i].status === 'confirmed') idx = i;
+    }
+    if (idx < 0) return { ok: false, message: '找不到已確認的付款回報' };
+    var keptJournalId = reports[idx].journalEntryId || '';
+    var orderIds = (reports[idx].orderIds || []).slice();
+    var applied = gb_applyRevertPaymentReport_(all.groups || [], all.bankJournal || [], reports[idx]);
+    reports[idx] = applied.report;
+    var savedRevert = gb_commitPaymentLocked_(applied.groups, orderIds, reports, revertOp);
+    var revertResult = { ok: true, message: '已返回待確認', operationId: revertOp, dataRevision: savedRevert.dataRevision, writes: savedRevert.writes };
+    gb_opSet_(revertOp, {
+      status: 'done',
+      kind: 'revert',
+      reportId: reportId,
+      journalKept: true,
+      journalEntryId: keptJournalId,
+      orderStatus: '未付款',
+      result: revertResult
+    });
+    return revertResult;
   });
-  return { ok: true, message: '已返回待確認' };
 }
 
 function gb_deletePaymentReport_(pl) {
   var reportId = pl && pl.reportId ? String(pl.reportId) : '';
   if (!reportId) return { ok: false, message: '缺少回報 ID' };
-  var all = gb_fetchAllData_();
-  var reports = all.paymentReports || [];
-  var report = null;
-  for (var i = 0; i < reports.length; i++) {
-    if (reports[i].id === reportId) report = reports[i];
-  }
-  if (!report) return { ok: false, message: '找不到付款回報' };
-  var groups = all.groups || [];
-  var bankJournal = all.bankJournal || [];
-  if (report.status === 'confirmed') {
-    var reverted = gb_applyRevertPaymentReport_(groups, bankJournal, report);
-    groups = reverted.groups;
-    bankJournal = reverted.bankJournal;
-  }
-  var nextReports = [];
-  for (var ri = 0; ri < reports.length; ri++) {
-    if (reports[ri].id !== reportId) nextReports.push(reports[ri]);
-  }
-  gb_performSave_({
-    groups: groups,
-    bankJournal: bankJournal,
-    exchangeRate: all.exchangeRate,
-    portalConfig: all.portalConfig,
-    paymentReports: nextReports
+  return gb_withDocumentLock_(function () {
+    var all = gb_fetchAllData_();
+    var reports = all.paymentReports || [];
+    var report = null;
+    for (var i = 0; i < reports.length; i++) {
+      if (reports[i].id === reportId) report = reports[i];
+    }
+    if (!report) return { ok: false, message: '找不到付款回報' };
+    var groups = all.groups || [];
+    var touched = [];
+    if (report.status === 'confirmed') {
+      touched = (report.orderIds || []).slice();
+      var reverted = gb_applyRevertPaymentReport_(groups, all.bankJournal || [], report);
+      groups = reverted.groups;
+    }
+    var nextReports = [];
+    for (var ri = 0; ri < reports.length; ri++) {
+      if (reports[ri].id !== reportId) nextReports.push(reports[ri]);
+    }
+    gb_commitPaymentLocked_(groups, touched, nextReports, 'delete_' + reportId);
+    return { ok: true, message: '已刪除付款回報' };
   });
-  return { ok: true, message: '已刪除付款回報' };
 }

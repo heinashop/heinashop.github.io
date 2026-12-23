@@ -85,6 +85,7 @@ function heinaIsPublicAction_(mod, act) {
   if (mod === 'auth' && act === 'login') return true;
   if (mod === 'groupbuy') {
     if (act === 'customerLookup') return true;
+    if (act === 'publicRevision') return true;
     if (act === 'changeLookupPin') return true;
     if (act === 'submitPaymentReport') return true;
     if (act === 'listPublicGroups') return true;
@@ -120,12 +121,17 @@ function unifiedApi(json) {
     if (act === 'session') return { ok: heinaAdminTokenValid_(req.adminToken) };
   }
   if (mod === 'groupbuy') {
-    if (act === 'getAppData') return gb_fetchAllData_();
+    if (act === 'getAppData') return gb_fetchAllData_(pl);
+    if (act === 'peekRevision') return gb_peekRevision_();
+    if (act === 'fetchSlice') return gb_fetchSlice_(pl);
     if (act === 'saveAppData') return gb_performSave_(pl);
     if (act === 'saveBankJournal') return gb_saveBankJournal_(pl);
+    if (act === 'deleteBankJournalRows') return gb_deleteBankJournalRows_(pl);
+    if (act === 'restoreBankJournalRows') return gb_restoreBankJournalRows_(pl);
     if (act === 'syncPortalLookupCustomers') return gb_syncPortalLookupCustomers_(pl);
     if (act === 'changeLookupPin') return gb_changeLookupPin_(pl);
     if (act === 'customerLookup') return gb_customerLookup_(pl);
+    if (act === 'publicRevision') return gb_publicRevision_();
     if (act === 'submitPaymentReport') return gb_submitPaymentReport_(pl);
     if (act === 'confirmPaymentReport') return gb_confirmPaymentReport_(pl);
     if (act === 'deletePaymentReport') return gb_deletePaymentReport_(pl);
