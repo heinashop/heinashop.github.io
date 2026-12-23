@@ -31,7 +31,7 @@ import type {
   GroupBuyOrder,
 } from '../api/types'
 import { V50GroupExcelModal } from '../modules/groupbuy/V50GroupExcelModal'
-import { syncV50GroupOrdersToDaigou, syncV50OrderToDaigou, reconcileShippingQueueFromDaigou } from '../modules/groupbuy/v50DaigouSync'
+import { syncV50OrderToDaigou, reconcileShippingQueueFromDaigou, reconcileV50Mirror } from '../modules/groupbuy/v50DaigouSync'
 import { downloadV50OrderTemplateXlsx, materializeImportedGroup } from '../modules/groupbuy/v50ExcelBridge'
 import {
   computeGroupBuyHubStats,
@@ -160,7 +160,7 @@ export function GroupBuyPreorderHubPage() {
       const merged = data.groups || []
       setGroups(merged)
       baseGroupsRef.current = merged
-      for (const g of merged) if (!g.ordersOmitted) syncV50GroupOrdersToDaigou(g)
+      reconcileV50Mirror(merged, { completeList: true })
       reconcileShippingQueueFromDaigou()
       setBankJournal(data.bankJournal || [])
       setPaymentReports(data.paymentReports || [])

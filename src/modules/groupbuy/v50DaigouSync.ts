@@ -7,6 +7,22 @@ import { isDaigouOrderShipped, isV50GroupReadyToShip, normalizeGroupStatus } fro
 
 const V50_ORDER_TAG = 'v50OrderId:'
 
+/**
+ * 備註裡是否有這個完整標記（後面要是空白或結尾）。
+ * 用 includes 的話，編號 A1 會誤配到 A10 的資料。
+ */
+export function noteHasMarker(note: string | undefined | null, marker: string): boolean {
+  const text = String(note || '')
+  let from = 0
+  for (;;) {
+    const at = text.indexOf(marker, from)
+    if (at < 0) return false
+    const next = text.charAt(at + marker.length)
+    if (next === '' || /\s/.test(next)) return true
+    from = at + 1
+  }
+}
+
 function buildV50GroupInternalNotes(groupId: string, status?: string) {
   return `v50GroupId:${groupId} v50Status:${normalizeGroupStatus(status)}`
 }
@@ -15,7 +31,7 @@ export function findSyncedDaigouOrderId(v50OrderId: string): string | null {
   const marker = `${V50_ORDER_TAG}${v50OrderId}`
   const directId = `o_v50_${v50OrderId}`
   const o = useDaigouStore.getState().orders.find(
-    (x) => x.id === directId || x.internalNote?.includes(marker) || x.notes?.includes(marker),
+    (x) => x.id === directId || noteHasMarker(x.internalNote, marker) || noteHasMarker(x.notes, marker),
   )
   return o?.id ?? null
 }
@@ -72,7 +88,7 @@ function ensureShipmentForDaigouOrder(order: Order) {
 function ensureShipmentsForV50Group(group: GroupBuyGroup) {
   if (!isV50GroupReadyToShip(normalizeGroupStatus(group.status))) return
   const marker = `v50GroupId:${group.id}`
-  const dgGroup = useDaigouStore.getState().groups.find((g) => g.internalNotes?.includes(marker))
+  const dgGroup = useDaigouStore.getState().groups.find((g) => noteHasMarker(g.internalNotes, marker))
   if (!dgGroup) return
   for (const o of useDaigouStore.getState().orders.filter((x) => x.groupId === dgGroup.id)) {
     ensureShipmentForDaigouOrder(o)
@@ -130,7 +146,7 @@ function ensureV50Group(group: GroupBuyGroup) {
   const st = useDaigouStore.getState()
   const marker = `v50GroupId:${group.id}`
   const internalNotes = buildV50GroupInternalNotes(group.id, group.status)
-  const existing = st.groups.find((g) => g.internalNotes?.includes(marker))
+  const existing = st.groups.find((g) => noteHasMarker(g.internalNotes, marker))
 
   const meta = {
     name: group.name,
@@ -205,7 +221,7 @@ export function syncV50OrderToDaigou(group: GroupBuyGroup, order: GroupBuyOrder)
   const marker = `${V50_ORDER_TAG}${order.id}`
   const nameTag = formatV50CustomerNameTag(order.customerName)
   const st = useDaigouStore.getState()
-  const existing = st.orders.find((o) => o.internalNote?.includes(marker) || o.notes?.includes(marker))
+  const existing = st.orders.find((o) => noteHasMarker(o.internalNote, marker) || noteHasMarker(o.notes, marker))
 
   const noteParts = [marker, `v50GroupId:${group.id}`, nameTag]
   if (isCod) noteParts.push('v50Payment:貨到付款')
@@ -258,4 +274,91 @@ export function syncV50GroupOrdersToDaigou(group: GroupBuyGroup) {
     syncV50OrderToDaigou(group, o)
   }
   ensureShipmentsForV50Group(group)
+}
+
+const V50_GROUP_NOTE = /v50GroupId:(\S+)/
+const V50_ORDER_NOTE = /v50OrderId:(\S+)/
+/** 一次要清掉的鏡像超過這個比例時視為異常（例如試算表被誤清），不動本機資料。 */
+const MIRROR_PRUNE_MAX_RATIO = 0.3
+const MIRROR_PRUNE_ALWAYS_OK = 20
+
+export type MirrorReconcileOptions = {
+  /** groups 是否為試算表上全部的團（一般讀取是；只抓幾團的增量同步不是）。 */
+  completeList: boolean
+  /** 已確定從試算表刪除的團。 */
+  removedGroupIds?: string[]
+  /** 已確定從試算表刪除的客訂。 */
+  removedOrderIds?: string[]
+}
+
+/**
+ * 用試算表讀到的團，校正本機「客單管理」鏡像：
+ * 1. 逐團把客訂寫進鏡像（沒有客訂的團也建立）
+ * 2. 試算表上已經沒有的客訂／團，從鏡像移除，總覽與客單頁才不會算到不存在的資料
+ * 回傳實際移除的鏡像客訂數；-1 表示數量異常而沒有清。
+ */
+export function reconcileV50Mirror(groups: GroupBuyGroup[], options: MirrorReconcileOptions): number {
+  const list = (groups || []).filter((g) => g && g.id)
+  const removedGroups = new Set((options.removedGroupIds || []).map(String))
+  const removedOrders = new Set((options.removedOrderIds || []).map(String))
+  if (list.length === 0 && removedGroups.size === 0 && removedOrders.size === 0) return 0
+
+  for (const g of list) {
+    if (g.ordersOmitted) continue
+    syncV50GroupOrdersToDaigou(g)
+    if (!(g.orders || []).length) ensureV50Group(g)
+  }
+
+  const allGroupIds = new Set(list.map((g) => String(g.id)))
+  // 增量同步的團可能只帶幾筆客訂，只有整團回傳的才能拿來判斷「這筆客訂已經不在」。
+  const fullGroupIds = new Set(
+    list
+      .filter((g) => !g.ordersOmitted && (options.completeList || (g as { ordersComplete?: boolean }).ordersComplete))
+      .map((g) => String(g.id)),
+  )
+  const liveOrderIds = new Set<string>()
+  for (const g of list) for (const o of g.orders || []) liveOrderIds.add(String(o.id))
+
+  const st = useDaigouStore.getState()
+  const groupGone = (gid: string) =>
+    removedGroups.has(gid) || (options.completeList && !allGroupIds.has(gid))
+  const mirrored = st.orders.filter((o) => V50_ORDER_NOTE.test(o.internalNote || ''))
+  const staleOrderIds = new Set<string>()
+  for (const o of mirrored) {
+    const note = o.internalNote || ''
+    const oid = note.match(V50_ORDER_NOTE)?.[1] || ''
+    const gid = note.match(V50_GROUP_NOTE)?.[1] || ''
+    if (!oid || !gid || liveOrderIds.has(oid)) continue
+    if (removedOrders.has(oid) || groupGone(gid) || fullGroupIds.has(gid)) staleOrderIds.add(o.id)
+  }
+
+  if (
+    staleOrderIds.size > MIRROR_PRUNE_ALWAYS_OK &&
+    staleOrderIds.size > mirrored.length * MIRROR_PRUNE_MAX_RATIO
+  ) {
+    console.warn(
+      `[heina] 鏡像客訂有 ${staleOrderIds.size}/${mirrored.length} 筆在試算表上找不到，數量異常，本機資料保留不動。`,
+    )
+    return -1
+  }
+
+  const staleGroupIds = new Set<string>()
+  for (const g of st.groups) {
+    const gid = (g.internalNotes || '').match(V50_GROUP_NOTE)?.[1] || ''
+    if (!gid || !groupGone(gid)) continue
+    const stillUsed = st.orders.some((o) => o.groupId === g.id && !staleOrderIds.has(o.id))
+    if (!stillUsed) staleGroupIds.add(g.id)
+  }
+  if (staleOrderIds.size === 0 && staleGroupIds.size === 0) return 0
+
+  useDaigouStore.setState((s) => ({
+    ...s,
+    orders: s.orders.filter((o) => !staleOrderIds.has(o.id)),
+    groups: s.groups.filter((g) => !staleGroupIds.has(g.id)),
+    // 只收掉系統自動排進去、還沒動過的出貨列；手動填過的出貨紀錄留著。
+    shipments: s.shipments.filter(
+      (x) => !(staleOrderIds.has(x.orderId) && x.status === 'not_packed' && !x.trackingNo),
+    ),
+  }))
+  return staleOrderIds.size
 }

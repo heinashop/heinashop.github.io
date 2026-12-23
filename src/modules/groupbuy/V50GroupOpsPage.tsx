@@ -19,7 +19,7 @@ import type {
 import { officialShipBucketLabel } from './shipDateText'
 import { materializeImportedGroup } from './v50ExcelBridge'
 import { V50GroupInfoCard } from './V50GroupInfoCard'
-import { syncV50OrderToDaigou, syncV50GroupOrdersToDaigou, findSyncedDaigouOrderId, removeSyncedDaigouOrder, reconcileShippingQueueFromDaigou } from './v50DaigouSync'
+import { syncV50OrderToDaigou, syncV50GroupOrdersToDaigou, findSyncedDaigouOrderId, removeSyncedDaigouOrder, reconcileShippingQueueFromDaigou, reconcileV50Mirror } from './v50DaigouSync'
 import { removePaymentReportsForOrder, syncPaymentReportsForOrderPaymentChange } from './paymentReportLogic'
 import { V50OrderMiniCard } from './V50OrderMiniCard'
 import { V50OrderDetailSheet } from './V50OrderDetailSheet'
@@ -239,7 +239,7 @@ export function V50GroupOpsPage() {
       setStatusMsg('')
       baseGroupsRef.current = rawGroups
       try {
-        for (const g of nextGroups) if (!g.ordersOmitted) syncV50GroupOrdersToDaigou(g)
+        reconcileV50Mirror(nextGroups, { completeList: true })
       } catch (syncError) {
         console.error(syncError)
       }

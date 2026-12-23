@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../context/useApi'
 import { isAdminSessionValid } from '../auth/adminSession'
 import { invalidateAppData, mergeCachedSlice } from '../adapters/gasHttp'
-import { syncV50GroupOrdersToDaigou } from '../modules/groupbuy/v50DaigouSync'
+import { reconcileV50Mirror } from '../modules/groupbuy/v50DaigouSync'
 import type { GroupBuyAppData, GroupBuyGroup } from '../api/types'
 import { noteBackendLevel } from './backendLevel'
 import {
@@ -56,7 +56,11 @@ export function SheetSyncBridge() {
         return
       }
       mergeCachedSlice(slice)
-      for (const group of slice.groups || []) syncV50GroupOrdersToDaigou(group as GroupBuyGroup)
+      reconcileV50Mirror((slice.groups || []) as GroupBuyGroup[], {
+        completeList: Boolean(slice.replaceAll),
+        removedGroupIds: slice.missingGroupIds,
+        removedOrderIds: slice.missingOrderIds,
+      })
       setState('idle')
       setMessage('')
     })

@@ -20,7 +20,7 @@ import {
   normalizeCustomerNameKey,
   resolveOrderCustomerDisplayName,
 } from '../modules/groupbuy/customerNameKey'
-import { syncV50GroupOrdersToDaigou } from '../modules/groupbuy/v50DaigouSync'
+import { syncV50GroupOrdersToDaigou, noteHasMarker } from '../modules/groupbuy/v50DaigouSync'
 import '../modules/groupbuy/groupbuy.css'
 import '../modules/groupbuy/v50OrderDetailSheet.css'
 
@@ -30,8 +30,8 @@ function resolveOrder(orders: Order[], rawId: string): Order | null {
   return (
     orders.find((x) => x.id === orderId) ??
     orders.find((x) => x.lookupCode === orderId) ??
-    orders.find((x) => x.internalNote?.includes(`v50OrderId:${orderId}`)) ??
-    orders.find((x) => x.notes?.includes(`v50OrderId:${orderId}`)) ??
+    orders.find((x) => noteHasMarker(x.internalNote, `v50OrderId:${orderId}`)) ??
+    orders.find((x) => noteHasMarker(x.notes, `v50OrderId:${orderId}`)) ??
     null
   )
 }
