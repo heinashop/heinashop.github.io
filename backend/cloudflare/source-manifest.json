@@ -1,12 +1,12 @@
 {
   "note": "gas/*.gs 的雜湊，產生 business.mjs 時記錄。不含私人資料。",
   "sha256": {
-    "Secrets.gs": "e467a15e613e8bbc496979bc850c5500b1b0ea86c97073741206c79025e01dfe",
-    "GroupBuy.gs": "6926578990c30d737f69ebbeefd228d43bd010f51c61db95f297e64dbbe6e1f3",
+    "Secrets.gs": "3f892577f8a1b16d39ba10ab56c91f65a519aaa0cb366e5ec40f3e01a8f341c8",
+    "GroupBuy.gs": "9bfd2cd8d5d27443ee83726613790eb1b43068989d81925b63f07e0705481fe5",
     "GroupStore.gs": "a98d9c01f007611420f336cac8e4bf963325889ef981f13ba147d7de4e662a44",
     "HeinaSafety.gs": "94902255f406bcfff45b152c772bc16a5ea57425482586950a3063eade5abbf1",
     "Ledger.gs": "5be09391590ea914566e95d018e4aaaafb531a00e33961b22a5312c9ea58f80c",
-    "Preorder.gs": "faa1c63c2a7dfc447cfc1a2309ff8ce37a1c65ef9f387647fb5a86e1ba1cc6e9",
+    "Preorder.gs": "6d3a3653ee71ef7a1fdfdea5134755ed061865ba22dc44128307ec3889506496",
     "SystemHub.gs": "8a6366893a03e380f243828a11f530d476abd9eb2b34fc40c07220c31e3c8352",
     "Storefront.gs": "72eeb1e958f645dca92dcd9a42f041eb99ff044c5ca65ba47b02085dc79dd605",
     "Web.gs": "4d9b7d59dca6b069cfac9b30ff26604f9419bf909e472da7b70a48426eb45020"

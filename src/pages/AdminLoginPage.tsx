@@ -70,8 +70,8 @@ export function AdminLoginPage() {
       setErr(`登入已鎖定，請 ${lockState.remainingMinutes} 分鐘後再試`)
       return
     }
-    if (pwd.length < 6) {
-      setErr('密碼至少 6 字元')
+    if (pwd.length < 10) {
+      setErr('密碼至少 10 字元')
       return
     }
     if (pwd !== pwd2) {
@@ -212,7 +212,7 @@ export function AdminLoginPage() {
           {setupMode ? (
             <form className="space-y-4" onSubmit={onSetup}>
               <label className="block text-xs font-medium text-slate-600">
-                新密碼（至少 6 字）
+                新密碼（至少 10 字）
                 <input
                   type="password"
                   autoComplete="new-password"

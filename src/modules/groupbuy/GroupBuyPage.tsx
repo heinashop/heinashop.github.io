@@ -9,6 +9,7 @@ import type {
   PortalConfig,
 } from '../../api/types'
 import { agentLog } from '../../debug/agentLog'
+import { isAdminSessionValid } from '../../auth/adminSession'
 import '../../ui.css'
 import './groupbuy.css'
 
@@ -143,7 +144,8 @@ export function GroupBuyPage() {
   }, [load])
 
   useEffect(() => {
-    if (localStorage.getItem('heina_mode') === 'admin') setAppMode('admin')
+    if (isAdminSessionValid()) setAppMode('admin')
+    localStorage.removeItem('heina_mode')
   }, [])
 
   const uploadToCloud = async () => {
@@ -282,20 +284,10 @@ export function GroupBuyPage() {
       <div className="gb-gateway">
         <h1 className="gb-gateway-title">Heina Shop</h1>
         <div className="gb-gateway-btns">
-          <button
-            type="button"
-            className="heina-btn"
-            onClick={() => {
-              const u = prompt('帳號')
-              const p = prompt('密碼')
-              if (u === 'admin' && p === '4502') {
-                setAppMode('admin')
-                localStorage.setItem('heina_mode', 'admin')
-              } else alert('帳號或密碼錯誤')
-            }}
-          >
+          {/* 管理身分只認後端登入；這裡不再用寫在程式裡的帳號密碼。 */}
+          <Link to="/login" className="heina-btn">
             管理員登入
-          </button>
+          </Link>
           <Link to="/lookup" className="heina-btn-outline gb-gateway-portal-link">
             顧客自助查詢
           </Link>
@@ -322,7 +314,6 @@ export function GroupBuyPage() {
             className="heina-btn-outline"
             onClick={() => {
               setAppMode('gateway')
-              localStorage.removeItem('heina_mode')
             }}
           >
             登出

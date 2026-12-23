@@ -124,10 +124,43 @@ function heinaAdminLocked_() {
   return heinaAdminFailCount_() >= 5;
 }
 
+function heinaAdminWithLock_(fn) {
+  var lock = null;
+  try {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) lock = null;
+  } catch (e) {
+    lock = null;
+  }
+  try {
+    return fn();
+  } finally {
+    if (lock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
+  }
+}
+
 function heinaNoteAdminFail_() {
-  var n = heinaAdminFailCount_() + 1;
-  CacheService.getScriptCache().put('heina_admin_fail', String(n), 900);
-  return n;
+  return heinaAdminWithLock_(function () {
+    var n = heinaAdminFailCount_() + 1;
+    CacheService.getScriptCache().put('heina_admin_fail', String(n), 900);
+    return n;
+  });
+}
+
+/**
+ * 鎖定期間每 20 秒只放行一次密碼比對，其餘請求直接拒絕（連比對都不做）。
+ * 店主輸入正確密碼最多等 20 秒就能登入，不會被別人的亂猜鎖在外面；
+ * 亂猜的人每分鐘最多試 3 次，無法靠大量請求暴力破解。
+ */
+function heinaAdminTakeSlowSlot_() {
+  return heinaAdminWithLock_(function () {
+    var cache = CacheService.getScriptCache();
+    if (cache.get('heina_auth_admin_slot')) return false;
+    cache.put('heina_auth_admin_slot', '1', 20);
+    return true;
+  });
 }
 
 function heinaClearAdminFail_() {
@@ -144,7 +177,10 @@ function heinaAdminLogin_(pl) {
     };
   }
   var given = pl && pl.password != null ? String(pl.password) : '';
-  // Correct credentials always win. A stranger's failed guesses must never lock the owner out.
+  var locked = heinaAdminLocked_();
+  if (locked && !heinaAdminTakeSlowSlot_()) {
+    return { ok: false, message: '嘗試次數過多，請等 20 秒後再試一次' };
+  }
   if (given && heinaSafeEqual_(given, expected)) {
     heinaClearAdminFail_();
     var issued = heinaIssueAdminToken_(12);
@@ -155,10 +191,10 @@ function heinaAdminLogin_(pl) {
       sessionHours: issued.sessionHours
     };
   }
-  if (heinaAdminLocked_()) {
-    return { ok: false, message: '嘗試次數過多，請約 15 分鐘後再試' };
-  }
   var n = heinaNoteAdminFail_();
+  if (locked) {
+    return { ok: false, message: '密碼錯誤。嘗試次數過多，每 20 秒只能再試一次' };
+  }
   var left = Math.max(0, 5 - n);
   return {
     ok: false,
@@ -176,7 +212,7 @@ function heinaAdminChangePassword_(pl) {
   if (!heinaSafeEqual_(current, expected)) {
     return { ok: false, message: '目前密碼不正確' };
   }
-  if (String(next).length < 6) return { ok: false, message: '新密碼至少 6 字元' };
+  if (String(next).length < 10) return { ok: false, message: '新密碼至少 10 字元' };
   if (heinaSafeEqual_(next, expected)) return { ok: false, message: '新密碼不可與目前密碼相同' };
   heinaSetScriptProp_(HEINA_PROP_ADMIN_PASSWORD, next);
   heinaClearAdminSessions_();
@@ -579,9 +615,6 @@ function gb_syncPortalLookupCustomers_(pl) {
 function gb_customerLookup_(pl) {
   var rawQ = pl && pl.customerName ? String(pl.customerName).trim() : '';
   var lookupPin = pl && pl.lookupPin != null ? String(pl.lookupPin) : '';
-  if (rawQ && gb_authThrottleLocked_('lookup', rawQ)) {
-    return { portalConfig: {}, matches: [], lookupError: '嘗試次數過多，請約 15 分鐘後再試' };
-  }
   var all = gb_fetchAllData_();
   var portalConfig = all.portalConfig;
   var matches = [];
@@ -614,37 +647,12 @@ function gb_customerLookup_(pl) {
     if (pc && pc.lineDisplayName) namePool[String(pc.lineDisplayName).trim()] = true;
   }
 
-  var poolKeys = Object.keys(namePool);
   var i;
-  for (i = 0; i < poolKeys.length; i++) {
-    if (poolKeys[i].toLowerCase() === qLower) addCandidate(poolKeys[i]);
+  var access = gb_authorizeLookup_(rawQ, lookupPin, namePool, candidateMap, portalCustomers);
+  if (!access.ok) {
+    return { portalConfig: portalConfig, matches: matches, lookupError: access.message, dataRevision: all.dataRevision };
   }
-  if (Object.keys(candidateMap).length === 0) {
-    for (i = 0; i < poolKeys.length; i++) {
-      if (poolKeys[i].toLowerCase().indexOf(qLower) >= 0) addCandidate(poolKeys[i]);
-    }
-  }
-  if (Object.keys(candidateMap).length === 0) addCandidate(rawQ);
-
-  var authorized = {};
-  var candKeys = Object.keys(candidateMap);
-  var authOkAny = false;
-  var lastAuthMsg = '查單密碼錯誤';
-  for (i = 0; i < candKeys.length; i++) {
-    var auth = gb_verifyLookupPin_(candKeys[i], lookupPin, portalCustomers);
-    if (auth.ok) {
-      authorized[candKeys[i].toLowerCase()] = true;
-      authOkAny = true;
-    } else if (auth.message) {
-      lastAuthMsg = auth.message;
-    }
-  }
-  if (!authOkAny) {
-    var lookupState = gb_authThrottleFail_('lookup', rawQ, 8);
-    if (Number(lookupState.until || 0) > Date.now()) lastAuthMsg = '嘗試次數過多，請約 15 分鐘後再試';
-    return { portalConfig: portalConfig, matches: matches, lookupError: lastAuthMsg, dataRevision: all.dataRevision };
-  }
-  gb_authThrottleClear_('lookup', rawQ);
+  var authorized = access.authorized;
 
   for (gi = 0; gi < groups.length; gi++) {
     g = groups[gi];
@@ -1231,39 +1239,129 @@ function gb_findPortalLookupCustomer_(name, list) {
   return null;
 }
 
+/**
+ * 密碼猜測次數限制。
+ * 查單、餘額備註、改密碼、付款回報、預購查單驗的是同一組查單密碼，所以共用同一組計數（pin），
+ * 不能靠換功能多猜幾次。銀行資訊密碼另外計（bank）。
+ */
+var GB_AUTH_GLOBAL_LIMIT = 60;
+var GB_AUTH_GLOBAL_WINDOW_MS = 10 * 60 * 1000;
+var GB_AUTH_NAME_MAX = 60;
+
+function gb_authScope_(scope) {
+  return String(scope || '') === 'bank' ? 'bank' : 'pin';
+}
+
 function gb_authThrottleKey_(scope, name) {
-  var raw = String(scope || '') + '|' + String(name || '').trim().toLowerCase();
+  var raw = gb_authScope_(scope) + '|' + String(name || '').replace(/\s+/g, '').toLowerCase().slice(0, GB_AUTH_NAME_MAX);
   var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, raw);
   var hex = '';
   for (var i = 0; i < digest.length; i++) hex += ('0' + (digest[i] & 255).toString(16)).slice(-2);
   return 'heina_auth_' + hex.slice(0, 40);
 }
 
-function gb_authThrottleState_(scope, name) {
+function gb_authCacheRead_(key) {
   try {
-    var raw = CacheService.getScriptCache().get(gb_authThrottleKey_(scope, name));
+    var raw = CacheService.getScriptCache().get(key);
     var state = raw ? JSON.parse(raw) : null;
     if (state && typeof state === 'object') return state;
   } catch (e) {}
-  return { fails: 0, until: 0 };
+  return null;
+}
+
+function gb_authThrottleState_(scope, name) {
+  return gb_authCacheRead_(gb_authThrottleKey_(scope, name)) || { fails: 0, until: 0 };
+}
+
+/** 全站在一段時間內猜錯太多次時，暫停所有同類驗證，擋掉「每個名字各猜幾次」的掃描。 */
+function gb_authGlobalLocked_(scope) {
+  var state = gb_authCacheRead_('heina_auth_global_' + gb_authScope_(scope));
+  return !!state && Number(state.until || 0) > Date.now();
 }
 
 function gb_authThrottleLocked_(scope, name) {
+  if (gb_authGlobalLocked_(scope)) return true;
   var state = gb_authThrottleState_(scope, name);
   return Number(state.until || 0) > Date.now();
 }
 
+/** 計數的讀與寫放在同一把鎖裡，同時送出的多個請求不會都讀到「0 次」。 */
+function gb_authWithLock_(fn) {
+  var lock = null;
+  try {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) lock = null;
+  } catch (e) {
+    lock = null;
+  }
+  try {
+    return fn();
+  } finally {
+    if (lock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
+  }
+}
+
 function gb_authThrottleFail_(scope, name, limit) {
-  var state = gb_authThrottleState_(scope, name);
-  if (Number(state.until || 0) > Date.now()) return state;
-  state.fails = Number(state.fails || 0) + 1;
-  if (state.fails >= (Number(limit) || 8)) state.until = Date.now() + 15 * 60 * 1000;
-  CacheService.getScriptCache().put(gb_authThrottleKey_(scope, name), JSON.stringify(state), 900);
-  return state;
+  return gb_authWithLock_(function () {
+    var cache = CacheService.getScriptCache();
+    var now = Date.now();
+    var globalKey = 'heina_auth_global_' + gb_authScope_(scope);
+    var global = gb_authCacheRead_(globalKey) || { fails: 0, start: now, until: 0 };
+    if (now - Number(global.start || 0) > GB_AUTH_GLOBAL_WINDOW_MS) global = { fails: 0, start: now, until: 0 };
+    global.fails = Number(global.fails || 0) + 1;
+    if (global.fails >= GB_AUTH_GLOBAL_LIMIT) global.until = Number(global.start) + GB_AUTH_GLOBAL_WINDOW_MS;
+    cache.put(globalKey, JSON.stringify(global), 900);
+
+    var state = gb_authThrottleState_(scope, name);
+    if (Number(state.until || 0) > now) return state;
+    state.fails = Number(state.fails || 0) + 1;
+    if (state.fails >= (Number(limit) || 8)) state.until = now + 15 * 60 * 1000;
+    cache.put(gb_authThrottleKey_(scope, name), JSON.stringify(state), 900);
+    return state;
+  });
 }
 
 function gb_authThrottleClear_(scope, name) {
   CacheService.getScriptCache().remove(gb_authThrottleKey_(scope, name));
+}
+
+/**
+ * 查單的名字比對與密碼驗證（團購與預購共用）。
+ * 名字必須與下單名字完全相同（不分大小寫）；輸入訂單編號時對應到該筆訂單的客人。
+ * 不做「包含這幾個字」的比對：那會讓一次查詢對上很多位客人。
+ * candidateMap 可先放入由訂單編號找到的名字。回傳 { ok, authorized:{小寫名字:true}, message }。
+ */
+function gb_authorizeLookup_(rawQ, lookupPin, namePool, candidateMap, portalCustomers) {
+  var qLower = String(rawQ || '').toLowerCase();
+  var names = gb_keys_(namePool || {});
+  var i;
+  for (i = 0; i < names.length; i++) {
+    if (names[i].toLowerCase() === qLower) candidateMap[names[i]] = true;
+  }
+  var candidates = gb_keys_(candidateMap);
+  if (!candidates.length) candidates = [String(rawQ || '').slice(0, GB_AUTH_NAME_MAX)];
+  var tooMany = '嘗試次數過多，請約 15 分鐘後再試';
+  for (i = 0; i < candidates.length; i++) {
+    if (gb_authThrottleLocked_('pin', candidates[i])) return { ok: false, authorized: {}, message: tooMany };
+  }
+  var authorized = {};
+  var okAny = false;
+  var message = '查單密碼錯誤';
+  for (i = 0; i < candidates.length; i++) {
+    var auth = gb_verifyLookupPin_(candidates[i], lookupPin, portalCustomers);
+    if (auth.ok) {
+      authorized[candidates[i].toLowerCase()] = true;
+      okAny = true;
+      gb_authThrottleClear_('pin', candidates[i]);
+    } else {
+      if (auth.message) message = auth.message;
+      var state = gb_authThrottleFail_('pin', candidates[i], 8);
+      if (Number(state.until || 0) > Date.now()) message = tooMany;
+    }
+  }
+  return { ok: okAny, authorized: authorized, message: message };
 }
 
 function gb_verifyLookupPin_(name, pin, list) {
@@ -1334,6 +1432,27 @@ function gb_upsertPortalLookupPin_(list, name, newPin) {
   return next;
 }
 
+function gb_isKnownCustomerName_(name, all) {
+  var q = String(name || '').trim();
+  if (!q) return false;
+  var list = (all && all.portalLookupCustomers) || [];
+  var i, j;
+  for (i = 0; i < list.length; i++) {
+    if (list[i] && (String(list[i].name || '').trim() === q || String(list[i].lineDisplayName || '').trim() === q)) return true;
+  }
+  var sources = [(all && all.groups) || []];
+  try { sources.push(po_readAllData_() || []); } catch (ignore) {}
+  for (var s = 0; s < sources.length; s++) {
+    for (i = 0; i < sources[s].length; i++) {
+      var orders = sources[s][i].orders || [];
+      for (j = 0; j < orders.length; j++) {
+        if (String(orders[j].customerName || '').trim() === q) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function gb_changeLookupPin_(pl) {
   gb_initSheets_();
   var all = gb_fetchAllData_();
@@ -1352,17 +1471,21 @@ function gb_changeLookupPin_(pl) {
   if (!/^\d{4}$/.test(next)) return { ok: false, message: '新密碼須為 4 位數字' };
   if (next !== confirm) return { ok: false, message: '兩次新密碼不一致' };
   if (next === cur) return { ok: false, message: '新密碼不可與目前密碼相同' };
-  var auth = gb_verifyLookupPin_(name, cur, all.portalLookupCustomers || []);
+  // 只有真的有訂單或已在名單上的客人可以設定密碼；不存在的名字不能拿來塞資料，也不透露名字存不存在。
+  var known = name.length <= GB_AUTH_NAME_MAX && gb_isKnownCustomerName_(name, all);
+  var auth = known ? gb_verifyLookupPin_(name, cur, all.portalLookupCustomers || []) : { ok: false, message: '目前密碼錯誤' };
   if (!auth.ok) {
     gb_authThrottleFail_('change_pin', name, 8);
     return { ok: false, message: auth.message || '目前密碼錯誤' };
   }
   gb_authThrottleClear_('change_pin', name);
-  var nextList = gb_upsertPortalLookupPin_(all.portalLookupCustomers || [], name, next);
-  var ss = SpreadsheetApp.getActive();
-  var settingsSheet = ss.getSheetByName(GB_SHEET_SETTINGS);
-  gb_writePortalLookupCustomers_(settingsSheet, nextList);
-  return { ok: true, message: '查單密碼已更新', lookupPin: next };
+  return gb_withDocumentLock_(function () {
+    var settingsSheet = SpreadsheetApp.getActive().getSheetByName(GB_SHEET_SETTINGS);
+    // 鎖內重新讀名單再寫，兩位客人同時改密碼不會互相蓋掉。
+    var current = gb_readPortalLookupCustomers_(gb_loadSettingsMap_(settingsSheet).map);
+    gb_writePortalLookupCustomers_(settingsSheet, gb_upsertPortalLookupPin_(current, name, next));
+    return { ok: true, message: '查單密碼已更新', lookupPin: next };
+  });
 }
 
 function gb_calcOrderBalance_(totalTwd, deposit, domesticShip, intlShip) {
@@ -4366,33 +4489,12 @@ function po_customerLookup_(pl) {
     if (pc && pc.lineDisplayName) namePool[String(pc.lineDisplayName).trim()] = true;
   }
 
-  var poolKeys = Object.keys(namePool);
-  for (i = 0; i < poolKeys.length; i++) {
-    if (poolKeys[i].toLowerCase() === qLower) addCandidate(poolKeys[i]);
+  // 與團購查單同一套：名字完全相符，猜錯次數與其他查單功能合併計算。
+  var access = gb_authorizeLookup_(rawQ, lookupPin, namePool, candidateMap, portalCustomers);
+  if (!access.ok) {
+    return { portalConfig: portalConfig, matches: matches, lookupError: access.message };
   }
-  if (Object.keys(candidateMap).length === 0) {
-    for (i = 0; i < poolKeys.length; i++) {
-      if (poolKeys[i].toLowerCase().indexOf(qLower) >= 0) addCandidate(poolKeys[i]);
-    }
-  }
-  if (Object.keys(candidateMap).length === 0) addCandidate(rawQ);
-
-  var authorized = {};
-  var candKeys = Object.keys(candidateMap);
-  var authOkAny = false;
-  var lastAuthMsg = '查單密碼錯誤';
-  for (i = 0; i < candKeys.length; i++) {
-    var auth = gb_verifyLookupPin_(candKeys[i], lookupPin, portalCustomers);
-    if (auth.ok) {
-      authorized[candKeys[i].toLowerCase()] = true;
-      authOkAny = true;
-    } else if (auth.message) {
-      lastAuthMsg = auth.message;
-    }
-  }
-  if (!authOkAny) {
-    return { portalConfig: portalConfig, matches: matches, lookupError: lastAuthMsg };
-  }
+  var authorized = access.authorized;
 
   for (gi = 0; gi < groups.length; gi++) {
     g = groups[gi];
