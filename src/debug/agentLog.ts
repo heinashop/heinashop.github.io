@@ -32,6 +32,8 @@ function pushBuffer(entry: Record<string, unknown>) {
 }
 
 export function agentLog(p: AgentLogPayload) {
+  // 只在本機開發時記錄；正式網站不把任何瀏覽資訊送到訪客電腦的連接埠。
+  if (!import.meta.env.DEV) return
   const entry = {
     sessionId: SESSION,
     timestamp: Date.now(),

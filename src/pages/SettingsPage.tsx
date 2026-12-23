@@ -56,8 +56,8 @@ export function SettingsPage() {
       addToast('請輸入新密碼', 'err')
       return
     }
-    if (adminPwdNew.length < 6) {
-      addToast('管理密碼至少 6 字元', 'err')
+    if (adminPwdNew.length < 10) {
+      addToast('管理密碼至少 10 字元', 'err')
       return
     }
     if (adminPwdNew !== adminPwdNew2) {
@@ -217,7 +217,7 @@ export function SettingsPage() {
                   </label>
                 ) : null}
                 <label className="mt-3 block">
-                  <span className="text-meta font-semibold text-ds-text-secondary">新密碼（至少 6 字元）</span>
+                  <span className="text-meta font-semibold text-ds-text-secondary">新密碼（至少 10 字元）</span>
                   <input
                     type="password"
                     autoComplete="new-password"

@@ -399,3 +399,67 @@ test('備份失敗不會擋住寫入，也不留下半份備份', () => {
   assert.deepEqual(ids(f.all().groups), ['gA', 'gB']);
   assert.equal(f.book.getSheets().filter((s) => s.getName().startsWith('備份_')).length, 0);
 });
+
+/* ---------- 安全：查單與登入 ---------- */
+
+test('查單：名字要完全相符，輸入一個字不會查到別人的訂單', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A', '已登記', [order('o1', '小明'), order('o2', '小明明'), order('o3', '阿華')])]);
+  const lookup = (name, pin = '8642') => f.call('groupbuy', 'customerLookup', { customerName: name, lookupPin: pin });
+  assert.deepEqual(lookup('小明').matches.map((m) => m.order.id), ['o1']);
+  assert.deepEqual(lookup('明').matches, []);
+  assert.deepEqual(lookup('小').matches, []);
+  // 輸入訂單編號只會看到那一筆訂單的客人。
+  assert.deepEqual(lookup('o3').matches.map((m) => m.order.customerName), ['阿華']);
+});
+
+test('查單密碼猜錯次數：換功能、換大小寫都算同一位客人，鎖定後正確密碼也要等', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A', '已登記', [order('o1', 'Amy')])]);
+  for (let i = 0; i < 3; i++) f.call('groupbuy', 'customerLookup', { customerName: 'Amy', lookupPin: '0000' });
+  for (let i = 0; i < 3; i++) f.call('preorder', 'customerLookup', { customerName: 'amy', lookupPin: '0001' });
+  for (let i = 0; i < 2; i++) f.call('groupbuy', 'customerBalanceMemos', { customerName: 'AMY', lookupPin: '0002' });
+  const locked = f.call('groupbuy', 'customerLookup', { customerName: 'Amy', lookupPin: '8642' });
+  assert.match(locked.lookupError, /嘗試次數過多/);
+  assert.deepEqual(locked.matches, []);
+  assert.match(f.call('preorder', 'customerLookup', { customerName: 'Amy', lookupPin: '8642' }).lookupError, /嘗試次數過多/);
+});
+
+test('全站猜錯太多次會暫停查單密碼驗證，擋掉逐一掃描名字', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A', '已登記', [order('o1', '甲')])]);
+  for (let i = 0; i < 60; i++) f.call('groupbuy', 'customerLookup', { customerName: '路人' + i, lookupPin: '0000' });
+  assert.match(f.call('groupbuy', 'customerLookup', { customerName: '甲', lookupPin: '8642' }).lookupError, /嘗試次數過多/);
+});
+
+test('改查單密碼：不存在的名字不能設定，也不會在名單裡多出資料', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A', '已登記', [order('o1', '甲')])]);
+  const change = (name) => f.call('groupbuy', 'changeLookupPin', { customerName: name, currentPin: '8642', newPin: '1357', confirmPin: '1357' });
+  assert.equal(change('不存在的人').ok, false);
+  assert.equal(change('x'.repeat(500)).ok, false);
+  assert.deepEqual(f.all().portalLookupCustomers, []);
+  assert.equal(change('甲').ok, true);
+  assert.deepEqual(f.all().portalLookupCustomers.map((c) => c.name), ['甲']);
+  assert.equal(f.call('groupbuy', 'customerLookup', { customerName: '甲', lookupPin: '1357' }).matches.length, 1);
+});
+
+test('管理登入：鎖定後不能一直猜，正確密碼最多等一個間隔就能登入', () => {
+  const f = fixture();
+  const login = (password) => f.call('auth', 'login', { password });
+  for (let i = 0; i < 5; i++) assert.equal(login('wrong-' + i).ok, false);
+  // 鎖定後第一個請求會被比對（佔用這 20 秒的名額），之後的請求直接被拒絕，連正確密碼都不比對。
+  assert.equal(login('wrong-again').ok, false);
+  const blocked = login('synthetic-admin-test');
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.message, /20 秒/);
+});
+
+test('管理登入：別人把登入猜到鎖定後，店主用正確密碼仍然登得進去', () => {
+  const f = fixture();
+  const login = (password) => f.call('auth', 'login', { password });
+  for (let i = 0; i < 5; i++) login('wrong-' + i);
+  assert.equal(login('synthetic-admin-test').ok, true);
+  // 登入成功後計數歸零，不再受限制。
+  assert.equal(login('synthetic-admin-test').ok, true);
+});

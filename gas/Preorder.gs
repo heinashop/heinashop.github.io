@@ -291,33 +291,12 @@ function po_customerLookup_(pl) {
     if (pc && pc.lineDisplayName) namePool[String(pc.lineDisplayName).trim()] = true;
   }
 
-  var poolKeys = Object.keys(namePool);
-  for (i = 0; i < poolKeys.length; i++) {
-    if (poolKeys[i].toLowerCase() === qLower) addCandidate(poolKeys[i]);
+  // 與團購查單同一套：名字完全相符，猜錯次數與其他查單功能合併計算。
+  var access = gb_authorizeLookup_(rawQ, lookupPin, namePool, candidateMap, portalCustomers);
+  if (!access.ok) {
+    return { portalConfig: portalConfig, matches: matches, lookupError: access.message };
   }
-  if (Object.keys(candidateMap).length === 0) {
-    for (i = 0; i < poolKeys.length; i++) {
-      if (poolKeys[i].toLowerCase().indexOf(qLower) >= 0) addCandidate(poolKeys[i]);
-    }
-  }
-  if (Object.keys(candidateMap).length === 0) addCandidate(rawQ);
-
-  var authorized = {};
-  var candKeys = Object.keys(candidateMap);
-  var authOkAny = false;
-  var lastAuthMsg = '查單密碼錯誤';
-  for (i = 0; i < candKeys.length; i++) {
-    var auth = gb_verifyLookupPin_(candKeys[i], lookupPin, portalCustomers);
-    if (auth.ok) {
-      authorized[candKeys[i].toLowerCase()] = true;
-      authOkAny = true;
-    } else if (auth.message) {
-      lastAuthMsg = auth.message;
-    }
-  }
-  if (!authOkAny) {
-    return { portalConfig: portalConfig, matches: matches, lookupError: lastAuthMsg };
-  }
+  var authorized = access.authorized;
 
   for (gi = 0; gi < groups.length; gi++) {
     g = groups[gi];

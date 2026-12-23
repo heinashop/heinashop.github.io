@@ -131,7 +131,7 @@ export function createServices(book,state,env) {
   return {
     writesEnabled:env.HEINA_WRITES_ENABLED==='true', SpreadsheetApp:spreadsheet, PropertiesService:{getScriptProperties:()=>props}, CacheService:{getScriptCache:()=>cache},
     // Requests are serialized by the owning Durable Object until the atomic Sheets batch completes.
-    LockService:{getDocumentLock:()=>({tryLock:()=>true,releaseLock:()=>{}})},
+    LockService:{getDocumentLock:()=>({tryLock:()=>true,releaseLock:()=>{}}),getScriptLock:()=>({tryLock:()=>true,releaseLock:()=>{}})},
     Session:{getScriptTimeZone:()=> 'Asia/Taipei'},
     Utilities:{getUuid:randomUUID,DigestAlgorithm:{SHA_256:'sha256'},computeDigest:(algorithm,value)=>[...createHash(algorithm).update(String(value)).digest()],
       formatDate:(date,timeZone,pattern)=>{

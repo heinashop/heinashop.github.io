@@ -115,10 +115,43 @@ function heinaAdminLocked_() {
   return heinaAdminFailCount_() >= 5;
 }
 
+function heinaAdminWithLock_(fn) {
+  var lock = null;
+  try {
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) lock = null;
+  } catch (e) {
+    lock = null;
+  }
+  try {
+    return fn();
+  } finally {
+    if (lock) {
+      try { lock.releaseLock(); } catch (ignore) {}
+    }
+  }
+}
+
 function heinaNoteAdminFail_() {
-  var n = heinaAdminFailCount_() + 1;
-  CacheService.getScriptCache().put('heina_admin_fail', String(n), 900);
-  return n;
+  return heinaAdminWithLock_(function () {
+    var n = heinaAdminFailCount_() + 1;
+    CacheService.getScriptCache().put('heina_admin_fail', String(n), 900);
+    return n;
+  });
+}
+
+/**
+ * 鎖定期間每 20 秒只放行一次密碼比對，其餘請求直接拒絕（連比對都不做）。
+ * 店主輸入正確密碼最多等 20 秒就能登入，不會被別人的亂猜鎖在外面；
+ * 亂猜的人每分鐘最多試 3 次，無法靠大量請求暴力破解。
+ */
+function heinaAdminTakeSlowSlot_() {
+  return heinaAdminWithLock_(function () {
+    var cache = CacheService.getScriptCache();
+    if (cache.get('heina_auth_admin_slot')) return false;
+    cache.put('heina_auth_admin_slot', '1', 20);
+    return true;
+  });
 }
 
 function heinaClearAdminFail_() {
@@ -135,7 +168,10 @@ function heinaAdminLogin_(pl) {
     };
   }
   var given = pl && pl.password != null ? String(pl.password) : '';
-  // Correct credentials always win. A stranger's failed guesses must never lock the owner out.
+  var locked = heinaAdminLocked_();
+  if (locked && !heinaAdminTakeSlowSlot_()) {
+    return { ok: false, message: '嘗試次數過多，請等 20 秒後再試一次' };
+  }
   if (given && heinaSafeEqual_(given, expected)) {
     heinaClearAdminFail_();
     var issued = heinaIssueAdminToken_(12);
@@ -146,10 +182,10 @@ function heinaAdminLogin_(pl) {
       sessionHours: issued.sessionHours
     };
   }
-  if (heinaAdminLocked_()) {
-    return { ok: false, message: '嘗試次數過多，請約 15 分鐘後再試' };
-  }
   var n = heinaNoteAdminFail_();
+  if (locked) {
+    return { ok: false, message: '密碼錯誤。嘗試次數過多，每 20 秒只能再試一次' };
+  }
   var left = Math.max(0, 5 - n);
   return {
     ok: false,
@@ -167,7 +203,7 @@ function heinaAdminChangePassword_(pl) {
   if (!heinaSafeEqual_(current, expected)) {
     return { ok: false, message: '目前密碼不正確' };
   }
-  if (String(next).length < 6) return { ok: false, message: '新密碼至少 6 字元' };
+  if (String(next).length < 10) return { ok: false, message: '新密碼至少 10 字元' };
   if (heinaSafeEqual_(next, expected)) return { ok: false, message: '新密碼不可與目前密碼相同' };
   heinaSetScriptProp_(HEINA_PROP_ADMIN_PASSWORD, next);
   heinaClearAdminSessions_();
