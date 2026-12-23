@@ -2089,8 +2089,14 @@ var GB_CHANGE_LOG_LIMIT = 60;
 var GB_CHANGE_LOG_ID_LIMIT = 300;
 /** 試算表單一儲存格上限 5 萬字元，超過就分段存。 */
 var GB_SETTING_CHUNK = 40000;
-/** 舊版前端整份送回付款回報時，這段時間內客人剛送出的待審回報不會被蓋掉。 */
-var GB_RECENT_REPORT_MS = 20 * 60 * 1000;
+/** 每天第一次寫入前自動備份，保留最近幾天。 */
+var GB_BACKUP_PREFIX = '備份_';
+var GB_BACKUP_KEEP = 10;
+/** 跟著訂單明細一起備份的清單（連同分段）。團的圖片與說明不會被任何寫入刪除，不重複備份。 */
+var GB_BACKUP_SETTING_KEYS = [
+  'paymentReportsJson', 'consolidationShipmentsJson', 'portalLookupCustomersJson', 'customerBalanceMemosJson',
+  'gb_orderRevMap', 'gb_groupRevMap', 'gb_dataRevision'
+];
 
 /** 存在「訂單明細」每一列的團欄位。 */
 var GB_SHARED_GROUP_FIELDS = [
@@ -2210,21 +2216,20 @@ function gb_applyListOps_(list, ops) {
 }
 
 /**
- * 舊版前端把整份付款回報送回來時用。它的清單可能是幾分鐘前的，
- * 客人剛送出的待審回報不在裡面，不能因此被刪掉。
+ * 舊格式把整份清單（付款回報、集運單）送回來時用。
+ * 送來的清單可能是空的或過期的（畫面沒讀到資料、開了很久沒重新整理），
+ * 所以只拿它來新增與更新；試算表上有、清單裡沒有的項目一律保留。
+ * 要刪除項目只能用 paymentReportOps / consolidationShipmentOps 明確指定。
  */
-function gb_mergeLegacyPaymentReports_(current, incoming) {
+function gb_mergeLegacyList_(current, incoming) {
   var out = (incoming || []).slice();
   var known = {};
   var i;
   for (i = 0; i < out.length; i++) known[String(out[i] && out[i].id)] = true;
-  var now = new Date().getTime();
   for (i = 0; i < (current || []).length; i++) {
-    var report = current[i];
-    if (!report || known[String(report.id)]) continue;
-    if (report.status !== 'pending') continue;
-    var at = Number(report.submittedAt || 0);
-    if (at && now - at <= GB_RECENT_REPORT_MS) out.unshift(report);
+    var item = current[i];
+    if (!item || known[String(item.id)]) continue;
+    out.push(item);
   }
   return out;
 }
@@ -2630,6 +2635,81 @@ function gb_peekRevision_() {
   };
 }
 
+/* ---------- 每日自動備份 ---------- */
+
+function gb_backupDayText_() {
+  return Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
+}
+
+function gb_isBackupSheetName_(name) {
+  return String(name).indexOf(GB_BACKUP_PREFIX) === 0 && /^\d{4}-\d{2}-\d{2}$/.test(String(name).substring(GB_BACKUP_PREFIX.length));
+}
+
+/**
+ * 每天第一次寫入「之前」，把訂單明細與幾份清單照原樣抄到隱藏分頁「備份_日期」。
+ * 已持有文件鎖時呼叫。當天已經有備份就什麼都不做。
+ * 備份失敗不擋寫入（只記錄），但也不會留下半份備份。
+ * 還原方式：把該分頁 A:Z 的內容貼回「訂單明細」，AB:AC 的內容貼回「系統設定」對應的鍵。
+ */
+function gb_ensureDailyBackup_() {
+  var ss, name, created = null;
+  try {
+    ss = SpreadsheetApp.getActive();
+    name = GB_BACKUP_PREFIX + gb_backupDayText_();
+    if (ss.getSheetByName(name)) return '';
+    var orderSheet = ss.getSheetByName(GB_SHEET_ORDERS);
+    var settingsSheet = ss.getSheetByName(GB_SHEET_SETTINGS);
+    if (!orderSheet || !settingsSheet) return '';
+    var last = orderSheet.getLastRow();
+    if (last < 2) return '';
+    var values = orderSheet.getRange(1, 1, last, GB_COLS).getValues();
+    var settings = gb_loadSettingsMap_(settingsSheet).map;
+    var pairs = [['Key', 'Value']];
+    for (var key in settings) {
+      if (!gb_hasOwn_(settings, key)) continue;
+      for (var k = 0; k < GB_BACKUP_SETTING_KEYS.length; k++) {
+        var base = GB_BACKUP_SETTING_KEYS[k];
+        if (key === base || key.indexOf(base + '__') === 0) { pairs.push([key, settings[key]]); break; }
+      }
+    }
+    created = ss.insertSheet(name);
+    gb_growSheet_(created, values.length, GB_COLS + 3);
+    // 出貨日是文字（例如 2027/03），先設文字格式，才不會被試算表轉成日期。
+    created.getRange(1, GB_COL.SHIP_DATE + 1, values.length, 1).setNumberFormat('@');
+    created.getRange(1, GB_COLS + 2, pairs.length, 2).setNumberFormat('@');
+    created.getRange(1, 1, values.length, GB_COLS).setValues(values);
+    created.getRange(1, GB_COLS + 2, pairs.length, 2).setValues(pairs);
+    if (typeof created.hideSheet === 'function') created.hideSheet();
+    gb_pruneBackups_(ss);
+    return name;
+  } catch (err) {
+    try { if (created && ss && typeof ss.deleteSheet === 'function') ss.deleteSheet(created); } catch (ignore) {}
+    try { console.error('每日備份失敗：' + (err && err.message ? err.message : err)); } catch (ignoreLog) {}
+    return '';
+  }
+}
+
+/** 新分頁預設 1000 列 26 欄，不夠就先加大。 */
+function gb_growSheet_(sheet, rows, columns) {
+  if (typeof sheet.getMaxRows === 'function' && sheet.getMaxRows() < rows) {
+    sheet.insertRowsAfter(sheet.getMaxRows(), rows - sheet.getMaxRows());
+  }
+  if (typeof sheet.getMaxColumns === 'function' && sheet.getMaxColumns() < columns) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), columns - sheet.getMaxColumns());
+  }
+}
+
+function gb_pruneBackups_(ss) {
+  if (typeof ss.getSheets !== 'function' || typeof ss.deleteSheet !== 'function') return;
+  var sheets = ss.getSheets();
+  var backups = [];
+  for (var i = 0; i < sheets.length; i++) {
+    if (gb_isBackupSheetName_(sheets[i].getName())) backups.push(sheets[i]);
+  }
+  backups.sort(function (a, b) { return a.getName() < b.getName() ? 1 : a.getName() > b.getName() ? -1 : 0; });
+  for (var d = GB_BACKUP_KEEP; d < backups.length; d++) ss.deleteSheet(backups[d]);
+}
+
 /* ---------- 讀取 ---------- */
 
 function gb_groupScope_(options) {
@@ -2853,7 +2933,7 @@ function gb_applySharedLists_(settingsSheet, payload) {
   } else if (payload.paymentReports) {
     gb_writePaymentReports_(
       settingsSheet,
-      gb_mergeLegacyPaymentReports_(gb_readPaymentReports_(settings), payload.paymentReports)
+      gb_mergeLegacyList_(gb_readPaymentReports_(settings), payload.paymentReports)
     );
   }
   if (payload.consolidationShipmentOps) {
@@ -2862,7 +2942,10 @@ function gb_applySharedLists_(settingsSheet, payload) {
       gb_applyListOps_(gb_readConsolidationShipments_(settings), payload.consolidationShipmentOps)
     );
   } else if (payload.consolidationShipments) {
-    gb_writeConsolidationShipments_(settingsSheet, payload.consolidationShipments);
+    gb_writeConsolidationShipments_(
+      settingsSheet,
+      gb_mergeLegacyList_(gb_readConsolidationShipments_(settings), payload.consolidationShipments)
+    );
   }
 }
 
@@ -3362,6 +3445,9 @@ function gb_withDocumentLock_(fn) {
   var lock = LockService.getDocumentLock();
   if (!lock.tryLock(25000)) throw new Error('另一筆寫入進行中，請稍候再試');
   try {
+    GB_SETTINGS_CACHE_ = null;
+    // 每天第一次寫入之前先備份，任何寫入路徑出錯都還有前一刻的資料可以還原。
+    gb_ensureDailyBackup_();
     GB_SETTINGS_CACHE_ = null;
     return fn();
   } finally {

@@ -62,6 +62,7 @@ class Sheet {
     this.data=data;
   }
   getName() { return this.name; }
+  hideSheet() { this.book.requests.push({updateSheetProperties:{properties:{sheetId:this.id,hidden:true},fields:'hidden'}}); this.hidden=true; return this; }
   getLastRow() { for(let r=this.data.length-1;r>=0;r--) if(this.data[r]?.some(present)) return r+1; return 0; }
   getLastColumn() { let n=0; for(const row of this.data) if(row) for(let c=row.length-1;c>=n;c--) if(present(row[c])) {n=c+1;break;} return n; }
   getRange(...args) { return new Range(this,...args); }
@@ -97,6 +98,12 @@ export class Workbook {
   getUrl() { return 'https://docs.google.com/spreadsheets/d/'+this.id+'/edit'; }
   getName() { return 'Heina'; }
   getSheetByName(name) { return this.sheets.find(s=>s.name===name)||null; }
+  getSheets() { return this.sheets.slice(); }
+  deleteSheet(sheet) {
+    const at=this.sheets.indexOf(sheet); if(at<0) throw new Error('找不到要刪除的工作表');
+    if(this.sheets.length===1) throw new Error('不能刪除最後一張工作表');
+    this.requests.push({deleteSheet:{sheetId:sheet.id}}); this.sheets.splice(at,1);
+  }
   insertSheet(name) {
     if(this.getSheetByName(name)) throw new Error('工作表名稱已存在');
     const id=Math.max(0,...this.sheets.map(s=>s.id))+1;

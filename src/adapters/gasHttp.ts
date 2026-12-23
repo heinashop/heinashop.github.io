@@ -134,6 +134,12 @@ let publicGroupsCache: { at: number; data: unknown } | null = null
 let mutationFlight = false
 /** 後端還沒更新到支援「已結束的團回標頭」時為 true。 */
 let legacyBackend = false
+/**
+ * 最近一次讀取團務資料失敗時為 true。
+ * 畫面上的清單此時可能是空的或不完整；在重新讀到資料之前不送出儲存，
+ * 以免把沒讀到的畫面當成「現在的資料」寫回去（2026-12-15 整批團務消失的原因）。
+ */
+let appDataReadFailed = false
 
 export { backendSupportsScopedSave }
 
@@ -235,6 +241,9 @@ export function createGasHttpClient(options?: {
       if (mutate && mutationFlight) {
         throw new Error('上一筆儲存還沒完成，請稍候再按')
       }
+      if (mutate && req.action === 'saveAppData' && appDataReadFailed) {
+        throw new Error('資料沒有讀取成功，為避免蓋掉試算表上的資料，請重新整理頁面後再儲存')
+      }
 
       if (mutate) {
         // 整份儲存若是從剛讀回來的資料組出來的，呼叫端會自己帶那份資料的版本。
@@ -296,6 +305,7 @@ export function createGasHttpClient(options?: {
             lastDataRevision = incomingRevision
             noteAppliedRevision(lastDataRevision)
             storeCache(scope, { revision: lastDataRevision, data: packed })
+            appDataReadFailed = false
           }
           if (publicList) publicGroupsCache = { at: Date.now(), data }
           if (mutate) {
@@ -309,6 +319,9 @@ export function createGasHttpClient(options?: {
             invalidateAppData()
           }
           return data
+        } catch (err) {
+          if (readApp) appDataReadFailed = true
+          throw err
         } finally {
           if (mutate) mutationFlight = false
           if (readApp) appDataFlights.delete(scope)
