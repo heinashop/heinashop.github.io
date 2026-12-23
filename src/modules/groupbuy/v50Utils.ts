@@ -406,7 +406,7 @@ function resolveShippingQueueTargetGroupId(
   if (filter?.groupId) return filter.groupId
   if (filter?.v50GroupId) {
     const marker = `v50GroupId:${filter.v50GroupId}`
-    return groups.find((g) => g.internalNotes?.includes(marker))?.id
+    return groups.find((g) => String(g.internalNotes || '').split(/\s+/).includes(marker))?.id
   }
   return undefined
 }

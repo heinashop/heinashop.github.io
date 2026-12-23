@@ -18,7 +18,7 @@
     "test": "npm run test:data && npm run test:smoke",
     "test:smoke": "tsc -b && vite build && vite build --config vite.config.gas.ts && node scripts/gas-web-finish.mjs && node scripts/bundle-apps-script-code.mjs",
     "ingest:user-xlsx": "tsx scripts/merge-user-xlsx.ts",
-    "test:data": "tsx scripts/test-group-save.ts && tsx scripts/test-group-flow.ts && tsx scripts/run-safety-checks.ts && npm --prefix backend/cloudflare test"
+    "test:data": "tsx scripts/test-group-save.ts && tsx scripts/test-group-flow.ts && tsx scripts/run-safety-checks.ts && tsx scripts/test-mirror-reconcile.ts && npm --prefix backend/cloudflare test"
   },
   "dependencies": {
     "framer-motion": "^12.23.12",

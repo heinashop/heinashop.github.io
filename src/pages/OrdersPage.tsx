@@ -4,7 +4,7 @@ import { Plus, Search } from 'lucide-react'
 import { Card, Btn, PageHeader, Chip, Modal, Empty } from '../components/ui'
 import { useApi } from '../context/useApi'
 import type { GroupBuyAppData } from '../api/types'
-import { syncV50GroupOrdersToDaigou } from '../modules/groupbuy/v50DaigouSync'
+import { reconcileV50Mirror } from '../modules/groupbuy/v50DaigouSync'
 import {
   classifyDaigouOrder,
   groupOrdersByCustomerName,
@@ -148,7 +148,7 @@ export function OrdersPage() {
     setSyncReady(false)
     try {
       const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData' })
-      for (const g of data.groups || []) syncV50GroupOrdersToDaigou(g)
+      reconcileV50Mirror(data.groups || [], { completeList: true })
 
       const want = (customerFromUrl || '').trim()
       if (want && dash === 'wait-deposit') {

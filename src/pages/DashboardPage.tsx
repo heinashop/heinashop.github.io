@@ -15,6 +15,9 @@ import { commercialDashboard, type PendingDepositCustomerRow } from '../daigou/c
 import { summarizePendingDepositByCustomerFromGroups } from '../modules/groupbuy/paymentReportLogic'
 import { countExpectedInboundThisMonth } from '../modules/groupbuy/inboundMonthLogic'
 import { TRANSACTION_CATEGORY_LABEL } from '../daigou/constants'
+import { isInGroupOps } from '../modules/groupbuy/groupLifecycle'
+import { summarizeImminentDates } from '../modules/groupbuy/v50Utils'
+import { reconcileV50Mirror } from '../modules/groupbuy/v50DaigouSync'
 import './dashboardPage.css'
 
 function linkTo(l: { to: string; search?: string }) {
@@ -57,17 +60,28 @@ export function DashboardPage() {
   const dash = commercialDashboard(s)
   const [groupbuyPending, setGroupbuyPending] = useState<PendingDepositCustomerRow[]>([])
   const [inboundExpectedCount, setInboundExpectedCount] = useState(0)
+  /** 與團務管理頁上方提醒同一套算法；讀取前或讀取失敗為 null */
+  const [deadlineCounts, setDeadlineCounts] = useState<{ closing: number; saleEnd: number } | null>(null)
 
   const loadGroupbuyPending = useCallback(async () => {
     try {
       const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData' })
       const loadedGroups = data.groups || []
+      // 下面的金額與待辦取自本機鏡像，先用試算表校正，才不會沿用這台裝置上的舊資料。
+      try {
+        reconcileV50Mirror(loadedGroups, { completeList: true })
+      } catch (syncError) {
+        console.error(syncError)
+      }
       setGroupbuyPending(summarizePendingDepositByCustomerFromGroups(loadedGroups))
       setInboundExpectedCount(countExpectedInboundThisMonth(loadedGroups))
+      const deadlines = summarizeImminentDates(loadedGroups.filter(isInGroupOps))
+      setDeadlineCounts({ closing: deadlines.closingGroups.length, saleEnd: deadlines.saleEndGroups.length })
     } catch (e) {
       console.error(e)
       setGroupbuyPending([])
       setInboundExpectedCount(0)
+      setDeadlineCounts(null)
     }
   }, [api])
 
@@ -115,8 +129,8 @@ export function DashboardPage() {
                 <CalendarClock className="h-4 w-4" />
               </span>
             </div>
-            <p className="dash-kpi-value">{dash.closingSoonGroupCount}</p>
-            <p className="dash-kpi-hint">近七日截團團務</p>
+            <p className="dash-kpi-value">{deadlineCounts ? deadlineCounts.closing : '—'}</p>
+            <p className="dash-kpi-hint">五日內結單的團務</p>
           </Link>
 
           <Link className="dash-kpi dash-kpi--peach" to={linkTo(dash.links.saleEndingGroups)}>
@@ -126,8 +140,8 @@ export function DashboardPage() {
                 <CalendarClock className="h-4 w-4" />
               </span>
             </div>
-            <p className="dash-kpi-value">{dash.saleEndingSoonGroupCount}</p>
-            <p className="dash-kpi-hint">近七日結束販賣</p>
+            <p className="dash-kpi-value">{deadlineCounts ? deadlineCounts.saleEnd : '—'}</p>
+            <p className="dash-kpi-hint">五日內結束販賣的團務</p>
           </Link>
           <Link className="dash-kpi dash-kpi--sky" to="/inbound-month">
             <div className="dash-kpi-top">
