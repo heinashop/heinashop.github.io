@@ -331,3 +331,71 @@ test('已結束的團只有標頭時，整份儲存不會把它的客訂、圖�
   assert.deepEqual(g.imageUrls, ['https://example.invalid/a.png']);
   assert.equal(g.description, '已結束團 說明');
 });
+
+/* ---------- 2026-12-15 整批消失的重現：畫面沒讀到資料，卻把空清單存了回去 ---------- */
+
+test('畫面沒讀到資料時新增一個團再儲存：其他團、客訂與付款回報都還在', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A', '已登記', [order('o1', '甲')]), group('gB', '團B', '已下單', [order('o2', '乙')]), group('gE', '舊團', '已結束', [order('o3', '丙')])]);
+  f.call('groupbuy', 'submitPaymentReport', { customerName: '甲', lookupPin: '8642', remittanceDate: '2026-12-01', lastFive: '12345', totalAmount: 120, orderIds: ['o1'], clientRequestId: 'r1' });
+  const before = f.all();
+  assert.equal(before.paymentReports.length, 1);
+  // 讀取失敗的畫面：清單是空的，付款回報、集運單也是空的，只有剛新增的一個團。
+  f.admin('saveAppData', { dataRevision: before.dataRevision, groups: [group('gN', '新團')], removedGroupIds: [], paymentReports: [], consolidationShipments: [] });
+  const after = f.all();
+  assert.deepEqual(ids(after.groups), ['gA', 'gB', 'gE', 'gN']);
+  assert.deepEqual(f.find(after, 'gA').orders.map((o) => o.id), ['o1']);
+  assert.deepEqual(f.find(after, 'gB').orders.map((o) => o.id), ['o2']);
+  assert.equal(after.paymentReports.length, 1, '空的付款回報清單不能把既有的回報清掉');
+});
+
+test('舊格式整份送回集運單：只新增與更新，不會把沒送來的集運單刪掉', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A')]);
+  f.mutate([], { consolidationShipmentOps: { upsert: [{ id: 's1', name: '第一批' }, { id: 's2', name: '第二批' }] } });
+  f.admin('saveAppData', { dataRevision: f.all().dataRevision, groups: [], consolidationShipments: [{ id: 's2', name: '第二批改名' }] });
+  const ships = f.all().consolidationShipments;
+  assert.deepEqual(ships.map((s) => s.id).sort(), ['s1', 's2']);
+  assert.equal(ships.find((s) => s.id === 's2').name, '第二批改名');
+  f.mutate([], { consolidationShipmentOps: { remove: ['s1'] } });
+  assert.deepEqual(f.all().consolidationShipments.map((s) => s.id), ['s2']);
+});
+
+test('每天第一次寫入前自動備份：備份是寫入前的樣子，同一天不重複，只留最近幾天', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A', '已登記', [order('o1', '甲')])]);
+  const backups = () => f.book.getSheets().filter((s) => /^備份_\d{4}-\d{2}-\d{2}$/.test(s.getName()));
+  // 第一次寫入時試算表還是空的，沒有東西可備份。
+  assert.equal(backups().length, 0);
+  // 模擬隔天：把今天的備份分頁拿掉後再寫入，應該先抄一份「寫入前」的資料。
+  const rowCount = f.orderSheet().getLastRow();
+  const snapshot = JSON.stringify(f.orderSheet().getRange(1, 1, rowCount, 26).getValues());
+  f.mutate([{ op: 'deleteGroup', groupId: 'gA' }]);
+  assert.equal(backups().length, 1);
+  const sheet = backups()[0];
+  assert.equal(sheet.hidden, true);
+  assert.equal(JSON.stringify(sheet.getRange(1, 1, rowCount, 26).getValues()), snapshot, '備份內容要是刪團之前的訂單明細');
+  const keys = sheet.getRange(1, 28, sheet.getLastRow(), 1).getValues().map((r) => r[0]).filter(Boolean);
+  assert.ok(keys.includes('gb_orderRevMap') && keys.includes('gb_dataRevision'));
+  assert.equal(ids(f.all().groups).length, 0);
+  // 同一天再寫入不會多一份。
+  f.seed([group('gB', '團B')]);
+  assert.equal(backups().length, 1);
+  // 舊的備份超過保留天數會被清掉。
+  for (let d = 1; d <= 14; d++) f.book.insertSheet('備份_2026-01-' + String(d).padStart(2, '0'));
+  f.book.deleteSheet(sheet);
+  f.seed([group('gC', '團C')]);
+  const names = backups().map((s) => s.getName()).sort();
+  assert.equal(names.length, 10);
+  assert.ok(!names.includes('備份_2026-01-01') && names.includes('備份_2026-01-14'));
+});
+
+test('備份失敗不會擋住寫入，也不留下半份備份', () => {
+  const f = fixture();
+  f.seed([group('gA', '團A')]);
+  const realInsert = f.book.insertSheet.bind(f.book);
+  f.book.insertSheet = (name) => { if (String(name).startsWith('備份_')) throw new Error('模擬建立分頁失敗'); return realInsert(name); };
+  f.seed([group('gB', '團B')]);
+  assert.deepEqual(ids(f.all().groups), ['gA', 'gB']);
+  assert.equal(f.book.getSheets().filter((s) => s.getName().startsWith('備份_')).length, 0);
+});

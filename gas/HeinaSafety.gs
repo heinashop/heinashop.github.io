@@ -24,6 +24,9 @@ function gb_withDocumentLock_(fn) {
   if (!lock.tryLock(25000)) throw new Error('另一筆寫入進行中，請稍候再試');
   try {
     GB_SETTINGS_CACHE_ = null;
+    // 每天第一次寫入之前先備份，任何寫入路徑出錯都還有前一刻的資料可以還原。
+    gb_ensureDailyBackup_();
+    GB_SETTINGS_CACHE_ = null;
     return fn();
   } finally {
     GB_SETTINGS_CACHE_ = null;
