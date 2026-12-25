@@ -20,7 +20,7 @@ import {
   normalizeCustomerNameKey,
   resolveOrderCustomerDisplayName,
 } from '../modules/groupbuy/customerNameKey'
-import { syncV50GroupOrdersToDaigou, noteHasMarker } from '../modules/groupbuy/v50DaigouSync'
+import { syncV50GroupsToDaigou, noteHasMarker } from '../modules/groupbuy/v50DaigouSync'
 import '../modules/groupbuy/groupbuy.css'
 import '../modules/groupbuy/v50OrderDetailSheet.css'
 
@@ -253,7 +253,7 @@ export function OrderDetailPage() {
         if (cancelled) return
         const list = data.groups || []
         // 同步時寫入 v50CustomerName，並校正客單 customerId
-        for (const g of list) syncV50GroupOrdersToDaigou(g)
+        syncV50GroupsToDaigou(list)
         setGbGroups(list)
       })
       .catch((e) => {

@@ -7,6 +7,49 @@ import { isDaigouOrderShipped, isV50GroupReadyToShip, normalizeGroupStatus } fro
 
 const V50_ORDER_TAG = 'v50OrderId:'
 
+type StoreState = ReturnType<typeof useDaigouStore.getState>
+
+/**
+ * 批次寫入用的暫存。store 每次 setState 都會把整份資料寫進 localStorage，
+ * 幾百筆客訂逐筆寫會寫出幾百 MB，手機瀏覽器會卡死後自動重新整理。
+ * 批次期間所有讀寫都落在這份暫存，結束時只寫一次；內容沒變就完全不寫。
+ */
+let draft: StoreState | null = null
+
+function readStore(): StoreState {
+  return draft ?? useDaigouStore.getState()
+}
+
+function writeStore(update: (s: StoreState) => StoreState) {
+  if (draft) draft = update(draft)
+  else useDaigouStore.setState(update)
+}
+
+function batchStore<T>(fn: () => T): T {
+  if (draft) return fn()
+  const start = useDaigouStore.getState()
+  draft = start
+  try {
+    return fn()
+  } finally {
+    const end = draft
+    draft = null
+    if (end && end !== start) useDaigouStore.setState(() => end)
+  }
+}
+
+/** 除了 updatedAt 以外，要寫入的欄位是否都跟現有的一樣。 */
+function sameFields(current: object, next: object): boolean {
+  const a = current as Record<string, unknown>
+  const b = next as Record<string, unknown>
+  for (const key of Object.keys(b)) {
+    if (key === 'updatedAt') continue
+    if (a[key] === b[key]) continue
+    if (JSON.stringify(a[key]) !== JSON.stringify(b[key])) return false
+  }
+  return true
+}
+
 /**
  * 備註裡是否有這個完整標記（後面要是空白或結尾）。
  * 用 includes 的話，編號 A1 會誤配到 A10 的資料。
@@ -30,7 +73,7 @@ function buildV50GroupInternalNotes(groupId: string, status?: string) {
 export function findSyncedDaigouOrderId(v50OrderId: string): string | null {
   const marker = `${V50_ORDER_TAG}${v50OrderId}`
   const directId = `o_v50_${v50OrderId}`
-  const o = useDaigouStore.getState().orders.find(
+  const o = readStore().orders.find(
     (x) => x.id === directId || noteHasMarker(x.internalNote, marker) || noteHasMarker(x.notes, marker),
   )
   return o?.id ?? null
@@ -40,7 +83,7 @@ export function findSyncedDaigouOrderId(v50OrderId: string): string | null {
 export function removeSyncedDaigouOrder(v50OrderId: string) {
   const daigouId = findSyncedDaigouOrderId(v50OrderId)
   if (!daigouId) return
-  useDaigouStore.setState((s) => ({
+  writeStore((s) => ({
     ...s,
     orders: s.orders.filter((o) => o.id !== daigouId),
     shipments: s.shipments.filter((x) => x.orderId !== daigouId),
@@ -68,7 +111,7 @@ function v50OrderStatus(group: GroupBuyGroup, payment: PaymentStatus): OrderStat
 }
 
 function ensureShipmentForDaigouOrder(order: Order) {
-  const st = useDaigouStore.getState()
+  const st = readStore()
   if (st.shipments.some((s) => s.orderId === order.id)) return
   if (isDaigouOrderShipped(order.orderStatus)) return
 
@@ -82,33 +125,35 @@ function ensureShipmentForDaigouOrder(order: Order) {
     shipDate: '',
     notes: '團務已抵台，待出貨',
   }
-  useDaigouStore.setState((s) => ({ ...s, shipments: [shipment, ...s.shipments] }))
+  writeStore((s) => ({ ...s, shipments: [shipment, ...s.shipments] }))
 }
 
 function ensureShipmentsForV50Group(group: GroupBuyGroup) {
   if (!isV50GroupReadyToShip(normalizeGroupStatus(group.status))) return
   const marker = `v50GroupId:${group.id}`
-  const dgGroup = useDaigouStore.getState().groups.find((g) => noteHasMarker(g.internalNotes, marker))
+  const dgGroup = readStore().groups.find((g) => noteHasMarker(g.internalNotes, marker))
   if (!dgGroup) return
-  for (const o of useDaigouStore.getState().orders.filter((x) => x.groupId === dgGroup.id)) {
+  for (const o of readStore().orders.filter((x) => x.groupId === dgGroup.id)) {
     ensureShipmentForDaigouOrder(o)
   }
 }
 
 /** 依客單管理現有資料補齊出貨物流佇列（團務已抵台，含未付訂金） */
 export function reconcileShippingQueueFromDaigou() {
-  const st = useDaigouStore.getState()
-  for (const g of st.groups) {
-    if (!isV50GroupReadyToShip(g.internalNotes)) continue
-    for (const o of st.orders.filter((x) => x.groupId === g.id)) {
-      ensureShipmentForDaigouOrder(o)
+  batchStore(() => {
+    const st = readStore()
+    for (const g of st.groups) {
+      if (!isV50GroupReadyToShip(g.internalNotes)) continue
+      for (const o of st.orders.filter((x) => x.groupId === g.id)) {
+        ensureShipmentForDaigouOrder(o)
+      }
     }
-  }
+  })
 }
 
 function ensureV50Customer(name: string) {
   const trimmed = String(name ?? '').trim()
-  const st = useDaigouStore.getState()
+  const st = readStore()
   const customer = st.customers.find(
     (c) =>
       customerNamesEqual(c.name, trimmed) || customerNamesEqual(c.lineDisplayName, trimmed),
@@ -128,7 +173,7 @@ function ensureV50Customer(name: string) {
     notes: '由 V50 團務客訂自動建立',
   }
   const newId = `c_v50_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`
-  useDaigouStore.setState((s) => ({
+  writeStore((s) => ({
     ...s,
     customers: [
       {
@@ -139,11 +184,11 @@ function ensureV50Customer(name: string) {
       ...s.customers,
     ],
   }))
-  return useDaigouStore.getState().customers.find((c) => c.id === newId)!
+  return readStore().customers.find((c) => c.id === newId)!
 }
 
 function ensureV50Group(group: GroupBuyGroup) {
-  const st = useDaigouStore.getState()
+  const st = readStore()
   const marker = `v50GroupId:${group.id}`
   const internalNotes = buildV50GroupInternalNotes(group.id, group.status)
   const existing = st.groups.find((g) => noteHasMarker(g.internalNotes, marker))
@@ -166,11 +211,12 @@ function ensureV50Group(group: GroupBuyGroup) {
   }
 
   if (existing) {
-    useDaigouStore.setState((s) => ({
+    if (sameFields(existing, meta)) return existing
+    writeStore((s) => ({
       ...s,
       groups: s.groups.map((g) => (g.id === existing.id ? { ...g, ...meta } : g)),
     }))
-    return useDaigouStore.getState().groups.find((g) => g.id === existing.id)!
+    return readStore().groups.find((g) => g.id === existing.id)!
   }
 
   const ng = {
@@ -178,7 +224,7 @@ function ensureV50Group(group: GroupBuyGroup) {
     ...meta,
     createdAt: Date.now(),
   }
-  useDaigouStore.setState((s) => ({ ...s, groups: [ng, ...s.groups] }))
+  writeStore((s) => ({ ...s, groups: [ng, ...s.groups] }))
   return ng
 }
 
@@ -220,7 +266,7 @@ export function syncV50OrderToDaigou(group: GroupBuyGroup, order: GroupBuyOrder)
         : 0
   const marker = `${V50_ORDER_TAG}${order.id}`
   const nameTag = formatV50CustomerNameTag(order.customerName)
-  const st = useDaigouStore.getState()
+  const st = readStore()
   const existing = st.orders.find((o) => noteHasMarker(o.internalNote, marker) || noteHasMarker(o.notes, marker))
 
   const noteParts = [marker, `v50GroupId:${group.id}`, nameTag]
@@ -249,7 +295,8 @@ export function syncV50OrderToDaigou(group: GroupBuyGroup, order: GroupBuyOrder)
   }
 
   if (existing) {
-    useDaigouStore.setState((s) => ({
+    if (sameFields(existing, payload)) return existing.lookupCode
+    writeStore((s) => ({
       ...s,
       orders: s.orders.map((o) =>
         o.id === existing.id ? { ...o, ...payload, id: o.id, lookupCode: o.lookupCode, createdAt: o.createdAt } : o,
@@ -265,15 +312,24 @@ export function syncV50OrderToDaigou(group: GroupBuyGroup, order: GroupBuyOrder)
     lookupCode,
     createdAt: Date.now(),
   }
-  useDaigouStore.setState((s) => ({ ...s, orders: [no, ...s.orders] }))
+  writeStore((s) => ({ ...s, orders: [no, ...s.orders] }))
   return lookupCode
 }
 
 export function syncV50GroupOrdersToDaigou(group: GroupBuyGroup) {
-  for (const o of group.orders || []) {
-    syncV50OrderToDaigou(group, o)
-  }
-  ensureShipmentsForV50Group(group)
+  batchStore(() => {
+    for (const o of group.orders || []) {
+      syncV50OrderToDaigou(group, o)
+    }
+    ensureShipmentsForV50Group(group)
+  })
+}
+
+/** 一次同步很多團，整批只寫一次本機儲存。不移除任何鏡像資料。 */
+export function syncV50GroupsToDaigou(groups: GroupBuyGroup[]) {
+  batchStore(() => {
+    for (const g of groups || []) if (g && !g.ordersOmitted) syncV50GroupOrdersToDaigou(g)
+  })
 }
 
 const V50_GROUP_NOTE = /v50GroupId:(\S+)/
@@ -298,6 +354,10 @@ export type MirrorReconcileOptions = {
  * 回傳實際移除的鏡像客訂數；-1 表示數量異常而沒有清。
  */
 export function reconcileV50Mirror(groups: GroupBuyGroup[], options: MirrorReconcileOptions): number {
+  return batchStore(() => reconcileV50MirrorNow(groups, options))
+}
+
+function reconcileV50MirrorNow(groups: GroupBuyGroup[], options: MirrorReconcileOptions): number {
   const list = (groups || []).filter((g) => g && g.id)
   const removedGroups = new Set((options.removedGroupIds || []).map(String))
   const removedOrders = new Set((options.removedOrderIds || []).map(String))
@@ -319,7 +379,7 @@ export function reconcileV50Mirror(groups: GroupBuyGroup[], options: MirrorRecon
   const liveOrderIds = new Set<string>()
   for (const g of list) for (const o of g.orders || []) liveOrderIds.add(String(o.id))
 
-  const st = useDaigouStore.getState()
+  const st = readStore()
   const groupGone = (gid: string) =>
     removedGroups.has(gid) || (options.completeList && !allGroupIds.has(gid))
   const mirrored = st.orders.filter((o) => V50_ORDER_NOTE.test(o.internalNote || ''))
@@ -351,7 +411,7 @@ export function reconcileV50Mirror(groups: GroupBuyGroup[], options: MirrorRecon
   }
   if (staleOrderIds.size === 0 && staleGroupIds.size === 0) return 0
 
-  useDaigouStore.setState((s) => ({
+  writeStore((s) => ({
     ...s,
     orders: s.orders.filter((o) => !staleOrderIds.has(o.id)),
     groups: s.groups.filter((g) => !staleGroupIds.has(g.id)),

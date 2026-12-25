@@ -26,7 +26,7 @@ import {
   syncShipmentsFromGroupStatuses,
 } from '../modules/groupbuy/consolidationLogic'
 import { isInGroupOps } from '../modules/groupbuy/groupLifecycle'
-import { syncV50GroupOrdersToDaigou } from '../modules/groupbuy/v50DaigouSync'
+import { syncV50GroupsToDaigou } from '../modules/groupbuy/v50DaigouSync'
 import './consolidationPage.css'
 
 type Tab = 'ready' | 'open' | 'arrived' | 'ended'
@@ -117,7 +117,7 @@ export function ConsolidationPage() {
         const committed = mutationMode ? applySavedRevisions(syncedGroups, saved) : syncedGroups
         baseGroupsRef.current = committed
         setGroups(committed)
-        for (const g of committed) syncV50GroupOrdersToDaigou(g)
+        syncV50GroupsToDaigou(committed)
       }
     } catch (e) {
       console.error(e)
@@ -169,7 +169,7 @@ export function ConsolidationPage() {
     baseGroupsRef.current = committed
     setGroups(committed)
     setShipments(shipsSynced)
-    for (const g of committed) syncV50GroupOrdersToDaigou(g)
+    syncV50GroupsToDaigou(committed)
   }
 
   const allAvailableSelected = available.length > 0 && available.every((p) => selected.has(parcelKey(p)))
