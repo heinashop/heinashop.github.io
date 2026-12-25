@@ -1,10 +1,16 @@
 /** 本機鏡像校正：沒客訂的團也要有、試算表上沒有的要移除、數量異常時不動。 */
 const mem = new Map<string, string>()
+let storageWrites = 0
 ;(globalThis as { localStorage?: unknown }).localStorage = {
   getItem: (k: string) => mem.get(k) ?? null,
-  setItem: (k: string, v: string) => void mem.set(k, v),
+  setItem: (k: string, v: string) => {
+    storageWrites += 1
+    mem.set(k, v)
+  },
   removeItem: (k: string) => void mem.delete(k),
 }
+// 讓 store 的 persist 真的寫進上面的 localStorage，才量得到寫入次數。
+;(globalThis as { window?: unknown }).window = globalThis
 
 import type { GroupBuyGroup } from '../src/api/types'
 
@@ -82,6 +88,23 @@ async function main() {
     today,
   )
   assert(s.closingGroups.length === 2 && s.saleEndGroups.length === 3, '結單 2、結束販賣 3（沒有客訂的團也算，已下單不算）')
+  // 幾百筆客訂逐筆寫本機儲存會讓手機瀏覽器卡死重整，整批只能寫一次。
+  const big: GroupBuyGroup[] = []
+  for (let g = 0; g < 90; g++) {
+    big.push(group('big' + String(g).padStart(3, '0'), Array.from({ length: 6 }, (_, i) => `bo${String(g).padStart(3, '0')}x${i}`)))
+  }
+  storageWrites = 0
+  reconcileV50Mirror(big, { completeList: false })
+  assert(storageWrites <= 2, `540 筆客訂第一次同步只寫本機儲存 ${storageWrites} 次`)
+  storageWrites = 0
+  reconcileV50Mirror(big, { completeList: false })
+  assert(storageWrites === 0, '資料沒變時不寫本機儲存')
+  const { syncV50GroupsToDaigou } = await import('../src/modules/groupbuy/v50DaigouSync')
+  big[0] = group('big000', ['bo000x0', 'bo000x1', 'bo000x2', 'bo000x3', 'bo000x4', 'bo000x5', 'boNew'])
+  storageWrites = 0
+  syncV50GroupsToDaigou(big)
+  assert(storageWrites === 1, '多一筆客訂時只寫一次')
+  assert(mirroredOrders().some((o) => (o.internalNote || '').includes('v50OrderId:boNew')), '新客訂有進鏡像')
   console.log('mirror reconcile: all passed')
 }
 

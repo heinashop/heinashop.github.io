@@ -8,7 +8,7 @@ import { StaffLookupStaffPreview } from './staffLookup/StaffLookupStaffPreview'
 import { adminSearchOrders, type AdminShipPhase } from '../daigou/portalSearch'
 import { useApi } from '../context/useApi'
 import type { GroupBuyAppData } from '../api/types'
-import { syncV50GroupOrdersToDaigou } from '../modules/groupbuy/v50DaigouSync'
+import { syncV50GroupsToDaigou } from '../modules/groupbuy/v50DaigouSync'
 import { classifyDaigouOrder, countOrderBuckets, groupOrdersByCustomerName, ORDER_BUCKET_LABELS, type DaigouOrderBucket } from '../modules/groupbuy/v50Utils'
 import { useDaigouStore } from '../daigou/store'
 import { CustomerNoteField } from '../components/customers/CustomerNoteField'
@@ -85,7 +85,7 @@ export function AdminNicknameSearchPage() {
     setSyncing(true)
     try {
       const data = await api.call<GroupBuyAppData>({ module: 'groupbuy', action: 'getAppData', payload: { groupScope: 'all' } })
-      for (const g of data.groups || []) syncV50GroupOrdersToDaigou(g)
+      syncV50GroupsToDaigou(data.groups || [])
     } catch (e) {
       console.error(e)
       addToast('團務資料同步失敗', 'err')
